@@ -1723,6 +1723,29 @@ function startUpload(up) {
   up._xhr = xhr;
 }
 
+// Upload dari URL: tempel link, server yang mengunduh lalu meneruskannya
+// ke Telegram. Respons membawa directLink ke file di drive ini (disalin
+// otomatis ke clipboard bila diizinkan browser).
+function handleUrlUpload() {
+  var input = $('url-input');
+  var url = input && input.value ? input.value.trim() : '';
+  if (!url) { showToast('Tempel dulu link file-nya.', 'error'); return; }
+  var btn = $('btn-upload-url');
+  if (btn) btn.disabled = true;
+  showToast('Mengunduh dari URL…');
+  api('/api/upload-url', { method: 'POST', body: { url: url } })
+    .then(function (data) {
+      if (input) input.value = '';
+      showToast(data.skipped ? 'Sudah ada (duplikat): ' + data.filename : 'Berhasil diunggah: ' + data.filename);
+      if (data.directLink && navigator.clipboard) {
+        navigator.clipboard.writeText(data.directLink).catch(function () {});
+      }
+      loadFiles();
+    })
+    .catch(function (err) { showToast('Gagal mengunggah dari URL: ' + (err.message || ''), 'error'); })
+    .finally(function () { if (btn) btn.disabled = false; });
+}
+
 // Retry a failed row without re-picking the file.
 function retryUpload(id) {
   var up = state.uploads.find(function (u) { return u.id === id; });
@@ -2450,6 +2473,8 @@ function bindEvents() {
   // Upload
   $('btn-upload-file').addEventListener('click', function () { $('file-input').click(); });
   $('btn-upload-folder').addEventListener('click', function () { $('folder-input').click(); });
+  $('btn-upload-url').addEventListener('click', handleUrlUpload);
+  $('url-input').addEventListener('keydown', function (e) { if (e.key === 'Enter') handleUrlUpload(); });
   $('file-input').addEventListener('change', function (e) { handleFiles(e.target.files); e.target.value = ''; });
   $('folder-input').addEventListener('change', function (e) { handleFiles(e.target.files); e.target.value = ''; });
 

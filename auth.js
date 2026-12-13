@@ -10,6 +10,12 @@ const crypto = require('crypto');
 
 const PASSWORD = process.env.DRIVE_PASSWORD || '';
 const COOKIE_NAME = 'drive_session';
+
+// Long-lived key for bots / AI tools (DRIVE_API_KEY). Unlike the web session
+// token (7 days, tied to the password login), this key never expires until
+// rotated in .env. It only gates the API — it cannot open the web UI wizard
+// or touch the Telegram login. If unset, only cookie/Bearer sessions work.
+const API_KEY = process.env.DRIVE_API_KEY || '';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 // Signing secret. If not provided we generate an ephemeral one, which
@@ -153,6 +159,15 @@ function clearSessionCookie(res) {
   res.setHeader('Set-Cookie', `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure}`);
 }
 
+function apiKeyMatches(candidate) {
+  if (!API_KEY || typeof candidate !== 'string' || candidate.length === 0) return false;
+  // Hash both sides first so timingSafeEqual always gets equal-length
+  // buffers, same pattern as passwordMatches above.
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(API_KEY).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 function isAuthenticated(req) {
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies[COOKIE_NAME];
@@ -160,7 +175,18 @@ function isAuthenticated(req) {
 
   // Allow a bearer token too, so curl / scripts can talk to the API.
   const auth = req.headers.authorization || '';
-  if (auth.startsWith('Bearer ')) return verifyToken(auth.slice(7).trim());
+  if (auth.startsWith('Bearer ')) {
+    const bearer = auth.slice(7).trim();
+    if (verifyToken(bearer)) return true;
+    // A dedicated API key (DRIVE_API_KEY) also works as a Bearer token —
+    // this is how bots and AI tools call the API without a web login.
+    if (apiKeyMatches(bearer)) return true;
+  }
+
+  // Same key as a query param, so a plain direct link can be fetched by
+  // tools that cannot set headers (?api_key=...). Only honoured when
+  // DRIVE_API_KEY is configured.
+  if (req.query && apiKeyMatches(req.query.api_key)) return true;
 
   return false;
 }
