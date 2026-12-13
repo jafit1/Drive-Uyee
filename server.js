@@ -1172,6 +1172,51 @@ function ffmpegPdfThumb(buffer) {
   });
 }
 
+// Office → PDF lewat LibreOffice headless, dipakai untuk thumbnail halaman
+// pertama .docx/.xlsx/.pptx/dll. Dipanggil sekali per berkas (hasilnya
+// di-cache ke disk), dan pemanggil membatasi ke satu konversi dalam satu
+// waktu lewat acquireOfficeSlot.
+function officeToPdf(sourcePath) {
+  return new Promise((resolve, reject) => {
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const outDir = path.join(require('os').tmpdir(), `office_pdf_${stamp}`);
+    try { fs.mkdirSync(outDir, { recursive: true }); } catch (e) { return reject(e); }
+    const args = ['--headless', '--convert-to', 'pdf', '--outdir', outDir, sourcePath];
+    const proc = spawn('soffice', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const errs = [];
+    let settled = false;
+    const buang = () => { try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {} };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { proc.kill('SIGKILL'); } catch {}
+      buang();
+      reject(new Error('soffice timeout 60 detik'));
+    }, 60000);
+    proc.stderr.on('data', (c) => errs.push(c));
+    proc.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      buang();
+      reject(e);
+    });
+    proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      let out = null;
+      try {
+        const pdfs = fs.readdirSync(outDir).filter((f) => f.toLowerCase().endsWith('.pdf')).sort();
+        if (pdfs.length) out = fs.readFileSync(path.join(outDir, pdfs[0]));
+      } catch (e) { out = null; }
+      buang();
+      if (out && out.length) return resolve(out);
+      reject(new Error(`soffice keluar dengan kode ${code}: ${Buffer.concat(errs).toString().slice(0, 200)}`));
+    });
+  });
+}
+
 async function hasFfmpeg() {
   if (ffmpegAvailable !== null) return ffmpegAvailable;
   ffmpegAvailable = await new Promise((resolve) => {
@@ -2050,6 +2095,23 @@ function releaseThumbSlot() {
   else thumbActive--;
 }
 
+// Konversi Office (LibreOffice) berat — satu saja dalam satu waktu, supaya
+// grid yang membuka banyak .docx tidak menenggelamkan VM.
+let officeActive = 0;
+const officeWaiting = [];
+function acquireOfficeSlot() {
+  if (officeActive < 1) {
+    officeActive++;
+    return Promise.resolve();
+  }
+  return new Promise(resolve => officeWaiting.push(resolve));
+}
+function releaseOfficeSlot() {
+  const next = officeWaiting.shift();
+  if (next) next();
+  else officeActive--;
+}
+
 // A native Telegram thumbnail is always JPEG regardless of what the file it
 // belongs to is, so serving it under the original extension mislabelled it:
 // the thumbnail of a PDF went out as application/pdf and no <img> would render
@@ -2075,6 +2137,41 @@ function sendCachedThumb(res, filePath) {
 function sendNoThumb(res) {
   res.setHeader('Cache-Control', 'public, max-age=60');
   return res.status(404).end();
+}
+
+// ── Tile bermerek ──────────────────────────────────────────────────────────
+// Berkas yang tidak bisa menghasilkan thumbnail asli (arsip, teks, audio tanpa
+// cover, Office yang gagal dirender, dsb.) tetap diberi gambar: tile 400×400
+// dengan warna per kategori + ekstensi besar + nama berkas. Tile disimpan
+// sebagai `.tile.webp` — terpisah dari `.webp` asli — supaya tile tidak pernah
+// menutupi thumbnail asli yang berhasil dibuat belakangan; urutan kandidat di
+// endpoint memeriksa `.webp`/`.jpg` dulu.
+const TILE_COLORS = { image: '#2563eb', video: '#7c3aed', document: '#b45309', audio: '#059669', archive: '#475569', other: '#475569' };
+const TILE_ARCHIVE_EXTS = new Set(['.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.apk']);
+const TILE_AUDIO_EXTS = new Set(['.mp3', '.m4a', '.flac', '.wav', '.ogg', '.aac', '.opus']);
+function escXml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function tileCategoryFor(file) {
+  const ext = (path.extname(file.filename || '') || '').toLowerCase();
+  if (TILE_ARCHIVE_EXTS.has(ext)) return 'archive';
+  if (TILE_AUDIO_EXTS.has(ext)) return 'audio';
+  if (file.category && TILE_COLORS[file.category]) return file.category;
+  return 'other';
+}
+async function buildTileThumb(fileKey, file) {
+  if (!sharp) return null;
+  const ext = ((path.extname(file.filename || '') || '').replace('.', '') || '?').toUpperCase().slice(0, 6);
+  const cat = tileCategoryFor(file);
+  const color = TILE_COLORS[cat] || TILE_COLORS.other;
+  const label = cat === 'archive' ? 'ARSIP' : cat === 'audio' ? 'AUDIO' : cat === 'document' ? 'DOKUMEN' : cat === 'video' ? 'VIDEO' : cat === 'image' ? 'GAMBAR' : 'BERKAS';
+  const name = escXml((file.filename || 'berkas').replace(/\.[^.]+$/, '').slice(0, 40));
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><rect width="400" height="400" fill="${color}"/><rect y="300" width="400" height="100" fill="#00000033"/><text x="200" y="185" font-family="sans-serif" font-size="76" font-weight="bold" fill="#ffffff" text-anchor="middle">${escXml(ext)}</text><text x="200" y="235" font-family="sans-serif" font-size="22" fill="#ffffff" opacity="0.85" text-anchor="middle">${label}</text><text x="200" y="352" font-family="sans-serif" font-size="21" fill="#ffffff" text-anchor="middle">${name}</text></svg>`;
+  const out = path.join(thumbDir, `${fileKey}.tile.webp`);
+  const buf = await sharp(Buffer.from(svg)).webp({ quality: 80 }).toBuffer();
+  fs.writeFileSync(out, buf);
+  db.updateFileThumb(fileKey, 'local_cached');
+  return out;
 }
 
 // Kenali jenis berkas dari beberapa byte pertama. Dipakai hanya ketika nama
@@ -2112,13 +2209,18 @@ app.get('/api/thumb/:fileKey', checkConfig, async (req, res) => {
     const candidates = [
       path.join(thumbDir, `${fileKey}.webp`),   // written by the Sharp path
       path.join(thumbDir, `${fileKey}.jpg`),    // written by the native path
+      path.join(thumbDir, `${fileKey}.tile.webp`), // branded tile fallback
       path.join(thumbDir, `${fileKey}${ext}`),  // legacy: original extension
     ];
     for (const p of candidates) {
       if (fs.existsSync(p)) return sendCachedThumb(res, p);
     }
 
-    if (!file.telegram_media_id) return sendNoThumb(res);
+    if (!file.telegram_media_id) {
+      const t = await buildTileThumb(fileKey, file).catch(() => null);
+      if (t) return sendCachedThumb(res, t);
+      return sendNoThumb(res);
+    }
     if (thumbMissedRecently(fileKey)) return sendNoThumb(res);
 
     const IMAGE_EXTS_SET = new Set(['.jpg','.jpeg','.png','.gif','.bmp','.webp','.heic','.heif','.tiff','.tif','.avif']);
@@ -2133,10 +2235,12 @@ app.get('/api/thumb/:fileKey', checkConfig, async (req, res) => {
     const isImageFile = file.category === 'image' || IMAGE_EXTS_SET.has(realExt);
     const isVideoFile = file.category === 'video' || VIDEO_EXTS_SET.has(realExt);
     const isPdfFile = realExt === '.pdf' || mimeAwal === 'application/pdf';
+    const OFFICE_EXTS_SET = new Set(['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp', '.rtf']);
+    const isOfficeFile = OFFICE_EXTS_SET.has(realExt);
     const totalSize = Number(file.total_size) || 0;
     // Native Telegram thumbs are checked for every kind first. Original-file
     // fallback is limited by size to protect small RAM instances.
-    const maySharp = !!sharp && (isImageFile || isVideoFile || isPdfFile) &&
+    const maySharp = !!sharp && (isImageFile || isVideoFile || isPdfFile || isOfficeFile) &&
       totalSize > 0 && totalSize <= THUMB_AUTO_BYTES;
 
     const nativePath = path.join(thumbDir, `${fileKey}.jpg`);
@@ -2191,7 +2295,7 @@ app.get('/api/thumb/:fileKey', checkConfig, async (req, res) => {
              menentukan. Berlaku untuk berkas yang datang sebagai
              application/octet-stream tanpa ekstensi — dan ternyata banyak juga
              yang berupa foto. */
-          let kind = isPdfFile ? 'pdf' : (isVideoFile ? 'video' : (isImageFile ? 'image' : ''));
+          let kind = isPdfFile ? 'pdf' : (isOfficeFile ? 'office' : (isVideoFile ? 'video' : (isImageFile ? 'image' : '')));
           if (!kind) {
             let kepala = null;
             try {
@@ -2216,8 +2320,8 @@ app.get('/api/thumb/:fileKey', checkConfig, async (req, res) => {
              thumbnail Telegram sendiri di langkah di atas. */
           if (kind === 'video' && await hasFfmpeg()) {
             if (totalSize > FFMPEG_MAX_BYTES) {
-              console.log(`Video ${file.filename} (${(totalSize / 1024 / 1024).toFixed(1)} MB) melewati batas frame ffmpeg.`);
-              return null;
+              console.log(`Video ${file.filename} (${(totalSize / 1024 / 1024).toFixed(1)} MB) melewati batas frame ffmpeg — diberi tile.`);
+              return 'tile';
             }
             const source = fs.readFileSync(sourcePath);
             let buf = null;
@@ -2265,6 +2369,34 @@ app.get('/api/thumb/:fileKey', checkConfig, async (req, res) => {
             }
           }
 
+          /* Office: LibreOffice mengubah ke PDF (satu konversi dalam satu
+             waktu — lihat acquireOfficeSlot), lalu halaman pertama digambar
+             seperti PDF biasa. */
+          if (kind === 'office') {
+            await acquireOfficeSlot();
+            let pdfBuf = null;
+            try { pdfBuf = await officeToPdf(sourcePath); }
+            catch (eOffice) { console.log(`LibreOffice gagal untuk ${file.filename}: ${eOffice.message}`); }
+            finally { releaseOfficeSlot(); }
+            if (!pdfBuf) return null;
+            let png = null;
+            try { png = await pdfFirstPage(pdfBuf); }
+            catch (ePdf) { console.log(`pdftoppm gagal atas hasil Office ${file.filename}: ${ePdf.message}`); }
+            if (!png) return null;
+            try {
+              const buf = await sharp(png)
+                .resize(600, 600, { fit: 'inside', withoutEnlargement: true })
+                .webp({ quality: 72 })
+                .toBuffer();
+              fs.writeFileSync(webpPath, buf);
+              db.updateFileThumb(fileKey, 'local_cached');
+              return webpPath;
+            } catch (eSharp) {
+              console.log(`Sharp gagal atas hasil render Office ${file.filename}: ${eSharp.message}`);
+              return null;
+            }
+          }
+
           const thumbSource = fs.readFileSync(sourcePath);
           /* HEIC/HEIF lewat heif-convert dulu: build sharp di npm tidak memuat
              plugin HEVC, jadi Sharp akan menolak berkasnya apa adanya. Nama
@@ -2291,9 +2423,23 @@ app.get('/api/thumb/:fileKey', checkConfig, async (req, res) => {
       }
     });
 
+    if (built === 'tile') {
+      const t = await buildTileThumb(fileKey, file).catch(() => null);
+      if (t) return sendCachedThumb(res, t);
+      return sendNoThumb(res);
+    }
     if (!built) {
       if (thumbMisses.size >= 2000) thumbMisses.delete(thumbMisses.keys().next().value);
       thumbMisses.set(fileKey, Date.now());
+      // Berkas yang secara struktural tidak bisa dibuatkan thumbnail asli
+      // (bukan gambar/video/PDF/Office, atau terlalu besar) tetap diberi tile,
+      // supaya grid selalu menampilkan gambar dan tidak mengulang percobaan
+      // Telegram yang mahal. Gambar/video/PDF/Office yang gagal di sini
+      // dibiarkan 404 + retry 60 detik — kegagalannya mungkin sementara.
+      if (!maySharp) {
+        const t = await buildTileThumb(fileKey, file).catch(() => null);
+        if (t) return sendCachedThumb(res, t);
+      }
       return sendNoThumb(res);
     }
     return sendCachedThumb(res, built);
