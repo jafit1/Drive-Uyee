@@ -131,6 +131,9 @@ app.get('/design.md', (req, res) => {
   res.sendFile(path.join(__dirname, 'DESIGN.md'));
 });
 
+// Public API docs: cara upload (web / URL / API) + direct link buat bot/AI.
+app.get('/api-docs', (req, res) => res.sendFile(path.join(staticDir, 'api-docs.html')));
+
 // ── Auth routes (must be registered before the /api gate) ──
 app.post('/api/auth/login', auth.loginHandler);
 app.post('/api/auth/logout', auth.logoutHandler);

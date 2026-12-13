@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dokumen API — Teledrive</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; line-height: 1.65; color: #1c2333; background: #fff; }
+  @media (prefers-color-scheme: dark) { body { color: #e6e9f0; background: #10131a; } code, pre { background: #1a1f2b !important; } pre { border-color: #2a3040 !important; } h1, h2 { border-color: #2a3040 !important; } a { color: #7fb3ff !important; } .note { background: #2a2410 !important; border-color: #5a4d1c !important; } }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 19px; margin: 32px 0 8px; padding-top: 20px; border-top: 1px solid #e5e8ef; }
+  p, li { font-size: 15px; }
+  a { color: #2563eb; }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 13px; background: #f1f3f7; padding: 1px 5px; border-radius: 4px; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 14px 16px; border-radius: 10px; overflow-x: auto; border: 1px solid #e5e8ef; }
+  pre code { background: none; padding: 0; color: inherit; }
+  .muted { color: #6b7280; }
+  .note { background: #fffbeb; border: 1px solid #fde68a; border-radius: 10px; padding: 12px 16px; font-size: 14px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e5e8ef; vertical-align: top; }
+</style>
+</head>
+<body>
+<h1>Dokumen API — Teledrive</h1>
+<p class="muted">Upload file ke Teledrive dari mana saja: web, link internet, atau API buat bot/AI. Semua file tersimpan di Telegram dan bisa diunduh lewat direct link.</p>
+
+<h2>Autentikasi</h2>
+<p>Semua endpoint <code>/api/*</code> butuh autentikasi. Bot/AI memakai <strong>API key</strong> khusus (bukan password web):</p>
+<ul>
+  <li>Header: <code>Authorization: Bearer API_KEY_KAMU</code></li>
+  <li>Atau query param: <code>?api_key=API_KEY_KAMU</code> — buat link polos yang langsung bisa di-fetch tanpa header.</li>
+</ul>
+<p>Kunci ini diatur di <code>.env</code> sebagai <code>DRIVE_API_KEY</code>. Perlakukan seperti password: jangan disebar. Kalau bocor, ganti nilainya di <code>.env</code> lalu restart aplikasi.</p>
+<p>Login web biasa tetap memakai cookie sesi dari <code>/api/auth/login</code> (password <code>DRIVE_PASSWORD</code>).</p>
+
+<h2>1. Upload file lokal via API</h2>
+<p>Kirim isi file langsung (multipart). Cocok buat bot yang pegang file-nya.</p>
+<pre><code>POST /api/upload
+Authorization: Bearer API_KEY_KAMU
+Content-Type: multipart/form-data
+
+field "file": isi file</code></pre>
+<pre><code>curl -X POST https://drive-uyee-tunnel.pages.dev/api/upload \
+  -H "Authorization: Bearer API_KEY_KAMU" \
+  -F "file=@/path/ke/file.pdf"</code></pre>
+<p>Respons sukses:</p>
+<pre><code>{"success": true, "fileKey": "abc123..."}</code></pre>
+
+<h2>2. Upload dari URL (link internet)</h2>
+<p>Server yang mengunduh file dari link lalu meneruskannya ke Telegram. Cocok buat bot/AI yang cuma pegang link. Bisa POST JSON atau GET polos:</p>
+<pre><code>POST /api/upload-url
+Authorization: Bearer API_KEY_KAMU
+Content-Type: application/json
+
+{"url": "https://contoh.com/file.pdf", "filename": "opsional-nama.pdf"}</code></pre>
+<pre><code>GET /api/upload-url?url=LINK_FILE&amp;api_key=API_KEY_KAMU</code></pre>
+<pre><code>curl "https://drive-uyee-tunnel.pages.dev/api/upload-url?url=https://upload.wikimedia.org/wikipedia/commons/3/3a/Cat03.jpg&amp;api_key=API_KEY_KAMU"</code></pre>
+<p>Respons sukses — sudah termasuk direct link ke file di Drive:</p>
+<pre><code>{
+  "success": true,
+  "fileKey": "abc123...",
+  "filename": "Cat03.jpg",
+  "size": 279603,
+  "mimeType": "image/jpeg",
+  "directLink": "https://drive-uyee-tunnel.pages.dev/api/download/abc123...",
+  "directLinkWithKey": "https://drive-uyee-tunnel.pages.dev/api/download/abc123...?api_key=API_KEY_KAMU"
+}</code></pre>
+<p>Nama file diambil dari: parameter <code>filename</code> → header <code>Content-Disposition</code> → nama di URL → ditebak dari tipe konten.</p>
+
+<h2>3. Upload dari web</h2>
+<p>Buka <a href="/">Teledrive</a>, pencet tombol <strong>File</strong> di kotak upload (atau seret file ke sana). Untuk file dari internet, tempel link di kolom URL lalu pencet <strong>URL</strong>.</p>
+
+<h2>Download langsung (direct link)</h2>
+<p>Setiap file punya direct link yang bisa dibuka AI/bot tanpa login web:</p>
+<pre><code>GET /api/download/:fileKey?api_key=API_KEY_KAMU</code></pre>
+<p>Tanpa <code>api_key</code>, link tetap bisa dibuka selama request membawa cookie sesi web atau header <code>Authorization: Bearer</code> (session token / API key).</p>
+
+<h2>Endpoint lain</h2>
+<table>
+  <tr><th>Method &amp; path</th><th>Fungsi</th></tr>
+  <tr><td><code>GET /api/files?search=&amp;category=</code></td><td>Daftar file di Drive</td></tr>
+  <tr><td><code>GET /api/download/:fileKey</code></td><td>Download file utuh</td></tr>
+  <tr><td><code>GET /api/preview/:fileKey</code></td><td>Preview (gambar/video/teks)</td></tr>
+  <tr><td><code>GET /api/thumb/:fileKey</code></td><td>Thumbnail kecil</td></tr>
+  <tr><td><code>DELETE /api/files/:fileKey</code></td><td>Hapus file dari Drive</td></tr>
+  <tr><td><code>GET /api/stats</code></td><td>Statistik Drive</td></tr>
+</table>
+
+<h2>Batasan &amp; catatan</h2>
+<ul>
+  <li>Ukuran file maksimal <strong>128 MB</strong> (bisa diubah lewat <code>MAX_UPLOAD_BYTES</code> di <code>.env</code>).</li>
+  <li>Upload dari URL hanya menerima <code>http(s)</code>, redirect maksimal 5x, dan menolak URL ke alamat privat (loopback, LAN, metadata cloud) — pelindung dari SSRF.</li>
+  <li>File duplikat (nama + ukuran sama, atau isi sama) tidak diunggah ulang — respons mengembalikan <code>fileKey</code> file yang sudah ada dengan <code>skipped: true</code>.</li>
+  <li>Kalau sesekali kena HTTP 504 dari tunnel, ulangi request sekali — tunnel kadang ngadat sesaat.</li>
+</ul>
+
+<div class="note"><strong>Contoh alur buat bot:</strong> bot terima link file dari user → panggil <code>GET /api/upload-url?url=LINK&amp;api_key=KUNCI</code> → ambil <code>directLinkWithKey</code> dari respons → kirim link itu balik ke user. Selesai.</div>
+
+<p class="muted">Teledrive — Dokumen API. Kembali ke <a href="/">Drive</a>.</p>
+</body>
+</html>
