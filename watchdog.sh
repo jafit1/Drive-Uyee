@@ -25,7 +25,9 @@ start_tunnel_client() {
   if [ -z "${HTTPS_PROXY:-}" ] && [ -f "$APP_DIR/.proxy-env" ]; then
     set -a; . "$APP_DIR/.proxy-env"; set +a
   fi
-  (setsid nohup env TUNNEL_BASE_URL=https://drive-uyee-tunnel.pages.dev TUNNEL_LOCAL=http://127.0.0.1:3002 TUNNEL_KEY_FILE="$HOME/.tunnel-key" NODE_USE_ENV_PROXY=1 node tunnel-client.mjs >>/tmp/drive-tunnel-client.log 2>&1 < /dev/null &)
+  # TUNNEL_POLL_MS=3000: poll idle maks ±28,8 ribu/hari (kuota Workers free
+  # 100 ribu/hari; 400 ms lama = ±216 ribu/hari, biang kuota habis 2026-12-15).
+  (setsid nohup env TUNNEL_BASE_URL=https://drive-uyee-tunnel.pages.dev TUNNEL_LOCAL=http://127.0.0.1:3002 TUNNEL_KEY_FILE="$HOME/.tunnel-key" TUNNEL_POLL_MS=3000 NODE_USE_ENV_PROXY=1 node tunnel-client.mjs >>/tmp/drive-tunnel-client.log 2>&1 < /dev/null &)
 }
 
 if ! pgrep -f "[t]unnel-client.mjs" >/dev/null 2>&1; then
