@@ -1924,7 +1924,9 @@ app.post('/api/upload', checkConfig, upload.single('file'), async (req, res) => 
     try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
     uploadProgress.set(uploadId, { total: 100, uploaded: 100, status: 'done', fileKey: existing.file_key, filename: originalName });
     setTimeout(() => uploadProgress.delete(uploadId), 10000);
-    return res.json({ success: true, fileKey: existing.file_key, skipped: true });
+    const dupBase = (process.env.PUBLIC_URL || '').replace(/\/$/, '')
+      || `${req.protocol}://${req.get('host')}`;
+    return res.json({ success: true, fileKey: existing.file_key, filename: originalName, size: totalSize, mimeType, directLink: `${dupBase}/api/download/${existing.file_key}`, skipped: true });
   }
 
   const tempDir2 = path.join(uploadDir, uploadId);
@@ -1932,7 +1934,11 @@ app.post('/api/upload', checkConfig, upload.single('file'), async (req, res) => 
 
   try {
     const result = await uploadStagedFileToTelegram({ fileKey, uploadId, tempFilePath, tempDir: tempDir2, sourcePath: filePath, originalName, mimeType, totalSize });
-    return res.json({ success: true, fileKey: result.fileKey, ...(result.skipped ? { skipped: true, duplicateOf: result.duplicateOf } : {}) });
+    // Samakan bentuk respons dengan /api/upload-url supaya bot/AI agent
+    // selalu dapat directLink, bukan cuma fileKey.
+    const base = (process.env.PUBLIC_URL || '').replace(/\/$/, '')
+      || `${req.protocol}://${req.get('host')}`;
+    return res.json({ success: true, fileKey: result.fileKey, filename: originalName, size: totalSize, mimeType, directLink: `${base}/api/download/${result.fileKey}`, ...(result.skipped ? { skipped: true, duplicateOf: result.duplicateOf } : {}) });
   } catch (err) {
     if (err.sessionRevoked) {
       return res.status(409).json({ error: err.publicMessage || SESSION_REVOKED_MESSAGE, sessionRevoked: true });
