@@ -86,14 +86,17 @@ for _try in 1 2; do
   sleep 3
 done
 if [ "$PUB_OK" = "0" ]; then
-  echo "$(date -u +%FT%TZ) watchdog: publik tidak 200 (2x coba), restart relay-client + tunnel-client" >> "$LOG"
-  pkill -f "[r]elay-client$" 2>/dev/null
+  # JANGAN bunuh relay-client di sini: publik lambat biasanya karena
+  # relay sedang jenuh transfer besar, dan membunuhnya mengubah lambat
+  # menjadi 502 untuk semua request yang sedang jalan (teramati
+  # 2026-12-21). Relay-client reconnect sendiri bila WS-nya mati, dan
+  # prosesnya yang mati sudah ditangani bagian relay di atas. Yang
+  # di-restart hanya tunnel-client (poll loop-nya pernah hang diam).
+  echo "$(date -u +%FT%TZ) watchdog: publik tidak 200 (2x coba), restart tunnel-client saja" >> "$LOG"
   pkill -f "[t]unnel-client.mjs" 2>/dev/null
   sleep 2
-  start_relay_client
-  echo "$(date -u +%FT%TZ) watchdog: relay-client di-start ulang (public check)" >> "$LOG"
   start_tunnel_client
   echo "$(date -u +%FT%TZ) watchdog: tunnel-client di-start ulang (public check)" >> "$LOG"
   sleep 5
-  curl -s -m 25 -o /dev/null https://drive-uyee-tunnel.pages.dev/ || echo "$(date -u +%FT%TZ) watchdog: publik MASIH tidak 200 setelah restart" >> "$LOG"
+  curl -s -m 25 -o /dev/null https://drive-uyee-tunnel.pages.dev/ || echo "$(date -u +%FT%TZ) watchdog: publik MASIH tidak 200 setelah restart tunnel" >> "$LOG"
 fi

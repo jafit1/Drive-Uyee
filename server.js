@@ -16,6 +16,7 @@ const dns = require('dns').promises;
 const net = require('net');
 const archiver = require('archiver');
 const { TelegramClient, Api } = require('telegram');
+const bigInt = require('big-integer');
 const { StringSession } = require('telegram/sessions');
 const { ProxyNetSockets } = require('./proxy-socket'); // MTProto via HTTP CONNECT (TCP mentah diblokir sandbox)
 const { computeCheck } = require('telegram/Password');
@@ -68,7 +69,10 @@ const THUMB_MAX_AGE_MS = Math.max(60 * 60 * 1000, Number(process.env.THUMB_MAX_A
 // punya timeout), jadi jalur resminya upload chunked paralel di bawah;
 // endpoint sekali-kirim tetap ada untuk file kecil.
 const MAX_UPLOAD_BYTES = Math.max(1024 * 1024, Number(process.env.MAX_UPLOAD_BYTES) || 2 * 1024 * 1024 * 1024);
-const UPLOAD_CHUNK_BYTES = Math.max(256 * 1024, Number(process.env.UPLOAD_CHUNK_BYTES) || 4 * 1024 * 1024);
+// Potongan 2 MiB: head respons tiap potongan harus tiba sebelum timeout
+// DO relay 25 dtk; 4 MiB di bawah beban paralel menembus batas itu dan
+// menjadi 502 (teramati 2026-12-21). 2 MiB x paralel 4 tetap cepat.
+const UPLOAD_CHUNK_BYTES = Math.max(256 * 1024, Number(process.env.UPLOAD_CHUNK_BYTES) || 2 * 1024 * 1024);
 
 // dataDir is resolved once in ./data-dir (imported above) and defaults to
 // ./data, matching the setup docs and the wizard. Set DATA_DIR to point it at a
@@ -3141,11 +3145,58 @@ async function streamTelegramDownload(req, res, file, fileKey, baseName, attachm
   let aborted = false;
   req.on('close', () => { aborted = true; });
   try {
-    for await (const chunk of client.iterDownload({ file: messages[0].media, requestSize: 1024 * 1024 })) {
-      if (aborted) break;
-      sent += chunk.length;
-      if (cacheOut && !cacheOut.write(chunk)) await new Promise(r => cacheOut.once('drain', r));
-      if (!res.write(chunk)) await new Promise(r => res.once('drain', r));
+    // Segmen 8 MiB diunduh paralel (4 jalur) dan dikirim berurutan:
+    // satu aliran GetFile sekuensial hanya ±0,5 MiB/dtk lewat proxy,
+    // paralel menembus plafon itu seperti fase upload.
+    const total = file.total_size || 0;
+    const SEG = 8 * 1024 * 1024;
+    const REQ = 512 * 1024;
+    const media = messages[0].media;
+    const fetchSegment = async (start) => {
+      const segBytes = Math.min(SEG, total - start);
+      const buffers = [];
+      let got = 0;
+      for await (const chunk of client.iterDownload({
+        file: media, offset: bigInt(start), requestSize: REQ,
+        limit: Math.ceil(segBytes / REQ),
+      })) {
+        buffers.push(chunk);
+        got += chunk.length;
+        if (got >= segBytes) break;
+      }
+      return buffers;
+    };
+    if (total > SEG) {
+      const segStarts = [];
+      for (let s = 0; s < total; s += SEG) segStarts.push(s);
+      const pending = new Map();
+      let nextToFetch = 0;
+      const launch = () => {
+        while (nextToFetch < segStarts.length && pending.size < 4 && !aborted) {
+          const idx = nextToFetch++;
+          pending.set(idx, fetchSegment(segStarts[idx]));
+        }
+      };
+      launch();
+      for (let idx = 0; idx < segStarts.length; idx++) {
+        if (aborted) break;
+        const buffers = await pending.get(idx);
+        pending.delete(idx);
+        launch();
+        for (const chunk of buffers) {
+          if (aborted) break;
+          sent += chunk.length;
+          if (cacheOut && !cacheOut.write(chunk)) await new Promise(r => cacheOut.once('drain', r));
+          if (!res.write(chunk)) await new Promise(r => res.once('drain', r));
+        }
+      }
+    } else {
+      for await (const chunk of client.iterDownload({ file: media, requestSize: REQ })) {
+        if (aborted) break;
+        sent += chunk.length;
+        if (cacheOut && !cacheOut.write(chunk)) await new Promise(r => cacheOut.once('drain', r));
+        if (!res.write(chunk)) await new Promise(r => res.once('drain', r));
+      }
     }
   } catch (err) {
     markRevokedIfNeeded(err, 'download');

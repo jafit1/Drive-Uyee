@@ -35,15 +35,15 @@
 <p>Login web biasa tetap memakai cookie sesi dari <code>/api/auth/login</code> (password <code>DRIVE_PASSWORD</code>).</p>
 
 <h2>1. Upload file besar (chunked, s.d. 2 GiB) — jalur utama</h2>
-<p>Batas 1 file = <strong>2 GiB</strong> (maksimal Telegram untuk akun biasa). File besar dikirim per potongan <strong>4 MiB</strong> yang boleh <strong>paralel</strong> dan urutan bebas; tiap potongan diverifikasi SHA-256-nya oleh server, dan file utuh diverifikasi lagi sebelum dicatat — file korup/parsial tidak pernah masuk daftar.</p>
+<p>Batas 1 file = <strong>2 GiB</strong> (maksimal Telegram untuk akun biasa). File besar dikirim per potongan <strong>2 MiB</strong> yang boleh <strong>paralel</strong> dan urutan bebas; tiap potongan diverifikasi SHA-256-nya oleh server, dan file utuh diverifikasi lagi sebelum dicatat — file korup/parsial tidak pernah masuk daftar.</p>
 <pre><code># 1) Mulai sesi (sha256 file utuh opsional tapi disarankan: duplikat isi
 #    langsung ketahuan tanpa kirim byte apa pun)
 POST /api/upload-init
 Authorization: Bearer API_KEY_KAMU
 {"filename": "film.mp4", "size": 734003200, "mimeType": "video/mp4", "sha256": "&lt;sha256 file utuh&gt;"}
--&gt; {"uploadId": "...", "chunkSize": 4194304, "totalChunks": 175}
+-&gt; {"uploadId": "...", "chunkSize": 2097152, "totalChunks": 350}
 
-# 2) Kirim potongan (paralel, mis. 4-8 jalur; indeks 0..totalChunks-1)
+# 2) Kirim potongan (paralel 4 jalur — lebih dari itu menjenuhkan relay dan memicu 502; indeks 0..totalChunks-1)
 PUT /api/upload-chunk/:uploadId/:index
 Authorization: Bearer API_KEY_KAMU
 X-Chunk-Sha256: &lt;sha256 potongan ini&gt;

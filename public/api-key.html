@@ -45,7 +45,7 @@ fetch('/api/settings/api-key', {credentials:'same-origin'})
       '',
       '3. File besar (maksimal 2 GB, batas Telegram) — upload chunked paralel:',
       'POST /api/upload-init {filename, size, mimeType, sha256} -> {uploadId, chunkSize, totalChunks}',
-      'PUT /api/upload-chunk/:uploadId/:index (body mentah 4 MB/potongan, paralel, header X-Chunk-Sha256)',
+      'PUT /api/upload-chunk/:uploadId/:index (body mentah 2 MB/potongan, paralel 4 jalur, header X-Chunk-Sha256)',
       'POST /api/upload-complete/:uploadId -> 202, lalu polling GET /api/upload-status/:uploadId sampai done',
       '',
       'Respons done berisi fileKey dan directLink. directLink langsung bisa dibuka tanpa header (token per-file, berlaku 30 hari). Bila respons 202, polling statusUrl-nya, jangan upload ulang.',
