@@ -34,20 +34,40 @@
 <p>Kunci ini diatur di <code>.env</code> sebagai <code>DRIVE_API_KEY</code>. Perlakukan seperti password: jangan disebar. Kalau bocor, ganti nilainya di <code>.env</code> lalu restart aplikasi.</p>
 <p>Login web biasa tetap memakai cookie sesi dari <code>/api/auth/login</code> (password <code>DRIVE_PASSWORD</code>).</p>
 
-<h2>1. Upload file lokal via API</h2>
-<p>Kirim isi file langsung (multipart). Cocok buat bot yang pegang file-nya.</p>
-<pre><code>POST /api/upload
+<h2>1. Upload file besar (chunked, s.d. 2 GiB) — jalur utama</h2>
+<p>Batas 1 file = <strong>2 GiB</strong> (maksimal Telegram untuk akun biasa). File besar dikirim per potongan <strong>4 MiB</strong> yang boleh <strong>paralel</strong> dan urutan bebas; tiap potongan diverifikasi SHA-256-nya oleh server, dan file utuh diverifikasi lagi sebelum dicatat — file korup/parsial tidak pernah masuk daftar.</p>
+<pre><code># 1) Mulai sesi (sha256 file utuh opsional tapi disarankan: duplikat isi
+#    langsung ketahuan tanpa kirim byte apa pun)
+POST /api/upload-init
 Authorization: Bearer API_KEY_KAMU
-Content-Type: multipart/form-data
+{"filename": "film.mp4", "size": 734003200, "mimeType": "video/mp4", "sha256": "&lt;sha256 file utuh&gt;"}
+-&gt; {"uploadId": "...", "chunkSize": 4194304, "totalChunks": 175}
 
-field "file": isi file</code></pre>
-<pre><code>curl -X POST https://drive-uyee-tunnel.pages.dev/api/upload \
+# 2) Kirim potongan (paralel, mis. 4-8 jalur; indeks 0..totalChunks-1)
+PUT /api/upload-chunk/:uploadId/:index
+Authorization: Bearer API_KEY_KAMU
+X-Chunk-Sha256: &lt;sha256 potongan ini&gt;
+body: byte mentah potongan
+-&gt; 422 bila potongan tidak utuh/hash salah: kirim ulang potongan itu saja.
+
+# 3) Selesaikan: server merakit + verifikasi, lalu meneruskan ke Telegram
+POST /api/upload-complete/:uploadId
+{"sha256": "&lt;opsional bila belum dikirim di init&gt;"}
+-&gt; 202 {"statusUrl": "/api/upload-status/:uploadId"} (atau langsung done)
+
+# 4) Polling status sampai done — di sana ada fileKey + directLink
+GET /api/upload-status/:uploadId
+-&gt; {"status": "done", "fileKey": "...", "directLink": "https://..."}</code></pre>
+<p>Sesi yang terputus (koneksi/restart) bisa dilanjutkan: potongan yang sudah diterima tersimpan di server selama 24 jam; <code>GET /api/upload-status/:uploadId</code> menunjukkan berapa potongan yang sudah masuk. Batalkan sesi dengan <code>DELETE /api/upload-session/:uploadId</code>.</p>
+
+<h2>2. Upload file kecil sekali kirim</h2>
+<p>Untuk file kecil (praktisnya s.d. ±8 MiB lewat jalur publik; body sekali-kirim dibatasi 32 MiB) kirim langsung multipart:</p>
+<pre><code>curl -X POST https://drive.mjiqbal.cv/api/upload \
   -H "Authorization: Bearer API_KEY_KAMU" \
   -F "file=@/path/ke/file.pdf"</code></pre>
-<p>Respons sukses:</p>
-<pre><code>{"success": true, "fileKey": "abc123..."}</code></pre>
+<p>Respons sukses berisi <code>fileKey</code> + <code>directLink</code>. Bila fase Telegram butuh waktu lebih lama, server menjawab <code>202</code> + <code>statusUrl</code> — polling alamat itu sampai <code>done</code> (jangan upload ulang).</p>
 
-<h2>2. Upload dari URL (link internet)</h2>
+<h2>3. Upload dari URL (link internet)</h2>
 <p>Server yang mengunduh file dari link lalu meneruskannya ke Telegram. Cocok buat bot/AI yang cuma pegang link. Bisa POST JSON atau GET polos:</p>
 <pre><code>POST /api/upload-url
 Authorization: Bearer API_KEY_KAMU
@@ -55,7 +75,7 @@ Content-Type: application/json
 
 {"url": "https://contoh.com/file.pdf", "filename": "opsional-nama.pdf"}</code></pre>
 <pre><code>GET /api/upload-url?url=LINK_FILE&amp;api_key=API_KEY_KAMU</code></pre>
-<pre><code>curl "https://drive-uyee-tunnel.pages.dev/api/upload-url?url=https://upload.wikimedia.org/wikipedia/commons/3/3a/Cat03.jpg&amp;api_key=API_KEY_KAMU"</code></pre>
+<pre><code>curl "https://drive.mjiqbal.cv/api/upload-url?url=https://upload.wikimedia.org/wikipedia/commons/3/3a/Cat03.jpg&amp;api_key=API_KEY_KAMU"</code></pre>
 <p>Respons sukses — sudah termasuk direct link ke file di Drive:</p>
 <pre><code>{
   "success": true,
@@ -63,24 +83,30 @@ Content-Type: application/json
   "filename": "Cat03.jpg",
   "size": 279603,
   "mimeType": "image/jpeg",
-  "directLink": "https://drive-uyee-tunnel.pages.dev/api/download/abc123...",
-  "directLinkWithKey": "https://drive-uyee-tunnel.pages.dev/api/download/abc123...?api_key=API_KEY_KAMU"
+  "directLink": "https://drive.mjiqbal.cv/api/download/abc123...?t=&lt;token&gt;",
+  "directLinkExpiresAt": "2027-01-20T00:00:00.000Z"
 }</code></pre>
-<p>Nama file diambil dari: parameter <code>filename</code> → header <code>Content-Disposition</code> → nama di URL → ditebak dari tipe konten.</p>
+<p>File besar dari URL: server menjawab <code>202</code> + <code>statusUrl</code>; polling sampai <code>done</code> untuk mengambil <code>directLink</code>. Nama file diambil dari: parameter <code>filename</code> → header <code>Content-Disposition</code> → nama di URL → ditebak dari tipe konten.</p>
 
-<h2>3. Upload dari web</h2>
+<h2>4. Upload dari web</h2>
 <p>Buka <a href="/">Teledrive</a>, pencet tombol <strong>File</strong> di kotak upload (atau seret file ke sana). Untuk file dari internet, tempel link di kolom URL lalu pencet <strong>URL</strong>.</p>
 
 <h2>Download langsung (direct link)</h2>
-<p>Setiap file punya direct link yang bisa dibuka AI/bot tanpa login web:</p>
-<pre><code>GET /api/download/:fileKey?api_key=API_KEY_KAMU</code></pre>
-<p>Tanpa <code>api_key</code>, link tetap bisa dibuka selama request membawa cookie sesi web atau header <code>Authorization: Bearer</code> (session token / API key).</p>
+<p><code>directLink</code> dari respons upload <strong>langsung bisa dibuka tanpa header apa pun</strong> — token bertanda tangan per-file sudah menempel di URL (<code>?t=...</code>), berlaku 30 hari, dan hanya membuka file itu (bukan API key). Siapa pun yang memegang link bisa mengunduh file tersebut sampai token kedaluwarsa, jadi perlakukan seperti link berbagi.</p>
+<p>Link baru untuk file yang sudah ada (token kedaluwarsa/link hilang):</p>
+<pre><code>GET /api/files/:fileKey/link
+Authorization: Bearer API_KEY_KAMU
+-&gt; {"directLink": "https://drive.mjiqbal.cv/api/download/abc123...?t=&lt;token&gt;", ...}</code></pre>
+<p>Tanpa token, <code>GET /api/download/:fileKey</code> tetap butuh cookie sesi web atau header <code>Authorization: Bearer</code>. Download file besar mengalir streaming dari Telegram, byte pertama keluar seketika.</p>
 
 <h2>Endpoint lain</h2>
 <table>
   <tr><th>Method &amp; path</th><th>Fungsi</th></tr>
   <tr><td><code>GET /api/files?search=&amp;category=</code></td><td>Daftar file di Drive</td></tr>
-  <tr><td><code>GET /api/download/:fileKey</code></td><td>Download file utuh</td></tr>
+  <tr><td><code>POST /api/upload-init</code> + <code>PUT /api/upload-chunk/:id/:index</code> + <code>POST /api/upload-complete/:id</code></td><td>Upload chunked paralel s.d. 2 GiB</td></tr>
+  <tr><td><code>GET /api/upload-status/:id</code></td><td>Status upload (receiving/uploading/done/error)</td></tr>
+  <tr><td><code>GET /api/files/:fileKey/link</code></td><td>Terbitkan directLink baru</td></tr>
+  <tr><td><code>GET /api/download/:fileKey?t=token</code></td><td>Download file utuh (direct link, tanpa header)</td></tr>
   <tr><td><code>GET /api/preview/:fileKey</code></td><td>Preview (gambar/video/teks)</td></tr>
   <tr><td><code>GET /api/thumb/:fileKey</code></td><td>Thumbnail kecil</td></tr>
   <tr><td><code>DELETE /api/files/:fileKey</code></td><td>Hapus file dari Drive</td></tr>
@@ -89,13 +115,15 @@ Content-Type: application/json
 
 <h2>Batasan &amp; catatan</h2>
 <ul>
-  <li>Ukuran file maksimal <strong>128 MB</strong> (bisa diubah lewat <code>MAX_UPLOAD_BYTES</code> di <code>.env</code>).</li>
+  <li>Ukuran 1 file maksimal <strong>2 GiB</strong> (maksimal Telegram akun biasa). Di atas batas itu server menolak dengan pesan jelas (413) sejak <code>upload-init</code>.</li>
+  <li>File besar wajib lewat upload chunked; sekali-kirim dibatasi body 32 MiB dan praktisnya hanya nyaman s.d. ±8 MiB lewat jalur publik.</li>
   <li>Upload dari URL hanya menerima <code>http(s)</code>, redirect maksimal 5x, dan menolak URL ke alamat privat (loopback, LAN, metadata cloud) — pelindung dari SSRF.</li>
   <li>File duplikat (nama + ukuran sama, atau isi sama) tidak diunggah ulang — respons mengembalikan <code>fileKey</code> file yang sudah ada dengan <code>skipped: true</code>.</li>
+  <li>Potongan yang gagal (422/5xx/koneksi putus) cukup dikirim ulang potongan itu saja — potongan lain yang sudah diterima tidak hilang.</li>
   <li>Kalau sesekali kena HTTP 504 dari tunnel, ulangi request sekali — tunnel kadang ngadat sesaat.</li>
 </ul>
 
-<div class="note"><strong>Contoh alur buat bot:</strong> bot terima link file dari user → panggil <code>GET /api/upload-url?url=LINK&amp;api_key=KUNCI</code> → ambil <code>directLinkWithKey</code> dari respons → kirim link itu balik ke user. Selesai.</div>
+<div class="note"><strong>Contoh alur buat bot:</strong> bot terima link file dari user, panggil <code>GET /api/upload-url?url=LINK&amp;api_key=API_KEY_KAMU</code>, ambil <code>directLink</code> dari respons (atau polling <code>statusUrl</code> bila 202), kirim link itu balik ke user — link langsung bisa dibuka tanpa header. Selesai.</div>
 
 <p class="muted">Teledrive — Dokumen API. Kembali ke <a href="/">Drive</a>.</p>
 </body>

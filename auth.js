@@ -168,6 +168,38 @@ function apiKeyMatches(candidate) {
   return crypto.timingSafeEqual(a, b);
 }
 
+// ── Signed direct-download token ──────────────────────────────
+// directLink hasil upload harus bisa dibuka langsung tanpa header
+// (permintaan bolo 2026-12-21: link polos kena 401 = "belum valid").
+// Token per-file: HMAC(DRIVE_SECRET, "dl:<fileKey>:<expiry>") — hanya
+// membuka satu file itu, ada masa berlaku, dan TIDAK membocorkan API key
+// mentah seperti ?api_key= lama. Siapa pun yang memegang link bisa
+// mengunduh file tersebut sampai token kedaluwarsa; link baru bisa
+// diterbitkan kapan pun lewat GET /api/files/:fileKey/link.
+const DIRECT_LINK_TTL_MS = Math.max(60 * 1000,
+  Number(process.env.DIRECT_LINK_TTL_DAYS || 30) * 24 * 60 * 60 * 1000);
+
+function signDownloadToken(fileKey, ttlMs) {
+  const expiry = Date.now() + (ttlMs || DIRECT_LINK_TTL_MS);
+  return { token: `${expiry}.${sign(`dl:${fileKey}:${expiry}`)}`, expiresAt: expiry };
+}
+
+function verifyDownloadToken(fileKey, token) {
+  if (typeof fileKey !== 'string' || !fileKey) return false;
+  if (typeof token !== 'string') return false;
+  const dot = token.indexOf('.');
+  if (dot < 1) return false;
+  const expiryRaw = token.slice(0, dot);
+  const providedSig = token.slice(dot + 1);
+  const expiry = parseInt(expiryRaw, 10);
+  if (!Number.isFinite(expiry) || Date.now() > expiry) return false;
+  const expectedSig = sign(`dl:${fileKey}:${expiryRaw}`);
+  const provided = Buffer.from(providedSig);
+  const expected = Buffer.from(expectedSig);
+  if (provided.length !== expected.length) return false;
+  return crypto.timingSafeEqual(provided, expected);
+}
+
 function isAuthenticated(req) {
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies[COOKIE_NAME];
@@ -194,6 +226,12 @@ function isAuthenticated(req) {
 // ── Middleware ──────────────────────────────────────────────
 function requireAuth(req, res, next) {
   if (isAuthenticated(req)) return next();
+  // Direct link bertanda tangan: GET /api/download/:fileKey?t=<exp>.<sig>
+  // (middleware ini terpasang di /api, jadi req.path tanpa prefix /api).
+  if (req.method === 'GET') {
+    const m = /^\/download\/([^/]+)$/.exec(req.path || '');
+    if (m && verifyDownloadToken(decodeURIComponent(m[1]), req.query && req.query.t)) return next();
+  }
   res.status(401).json({ error: 'Tidak terautentikasi. Silakan masuk terlebih dahulu.', unauthenticated: true });
 }
 
@@ -234,5 +272,8 @@ module.exports = {
   loginHandler,
   logoutHandler,
   statusHandler,
-  isAuthenticated
+  isAuthenticated,
+  signDownloadToken,
+  verifyDownloadToken,
+  DIRECT_LINK_TTL_MS
 };

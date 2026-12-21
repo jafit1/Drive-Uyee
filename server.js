@@ -62,7 +62,13 @@ const CACHE_MAX_AGE_MS = Math.max(60_000, Number(process.env.CACHE_MAX_AGE_MS) |
 // 48 MB of thumbs is cheap and lasts a week.
 const THUMB_MAX_BYTES = Math.max(4 * 1024 * 1024, Number(process.env.THUMB_MAX_BYTES) || 48 * 1024 * 1024);
 const THUMB_MAX_AGE_MS = Math.max(60 * 60 * 1000, Number(process.env.THUMB_MAX_AGE_MS) || 7 * 24 * 60 * 60 * 1000);
-const MAX_UPLOAD_BYTES = Math.max(1024 * 1024, Number(process.env.MAX_UPLOAD_BYTES) || 128 * 1024 * 1024);
+// Batas 1 file = batas Telegram untuk sesi user biasa: 2 GiB
+// (permintaan bolo 2026-12-21). File sebesar itu TIDAK bisa sekali kirim
+// lewat jalur publik (Cloudflare free membatasi body per request dan relay
+// punya timeout), jadi jalur resminya upload chunked paralel di bawah;
+// endpoint sekali-kirim tetap ada untuk file kecil.
+const MAX_UPLOAD_BYTES = Math.max(1024 * 1024, Number(process.env.MAX_UPLOAD_BYTES) || 2 * 1024 * 1024 * 1024);
+const UPLOAD_CHUNK_BYTES = Math.max(256 * 1024, Number(process.env.UPLOAD_CHUNK_BYTES) || 4 * 1024 * 1024);
 
 // dataDir is resolved once in ./data-dir (imported above) and defaults to
 // ./data, matching the setup docs and the wizard. Set DATA_DIR to point it at a
@@ -311,6 +317,39 @@ setInterval(async () => {
 
 // Upload progress map
 const uploadProgress = new Map();
+
+// directLink yang benar-benar bisa dibuka tanpa header: token bertanda
+// tangan per-file (lihat auth.js), bukan API key mentah di URL.
+function directLinkFor(req, fileKey) {
+  const base = (process.env.PUBLIC_URL || '').replace(/\/$/, '')
+    || (req ? `${req.protocol}://${req.get('host')}` : '');
+  const { token, expiresAt } = auth.signDownloadToken(fileKey);
+  return { directLink: `${base}/api/download/${fileKey}?t=${token}`, directLinkExpiresAt: new Date(expiresAt).toISOString() };
+}
+
+// Job upload latar (single-shot besar / upload-url / chunked): request HTTP
+// hanya menunggu sebentar; bila belum selesai klien menerima 202 +
+// statusUrl dan polling GET /api/upload-status/:id. Ini membunuh kelas bug
+// lama: klien kena 502 timeout padahal file sebenarnya selesai di server
+// (orphan tanpa fileKey di tangan klien).
+const uploadJobs = new Map(); // id -> {state, filename, size, result, error, startedAt}
+function trackJob(id, filename, size, promise) {
+  const job = { state: 'uploading', filename, size, result: null, error: null, startedAt: Date.now() };
+  uploadJobs.set(id, job);
+  promise.then(
+    (result) => { job.state = 'done'; job.result = result; },
+    (err) => { job.state = 'error'; job.error = err; }
+  ).finally(() => setTimeout(() => uploadJobs.delete(id), 60 * 60 * 1000).unref());
+  return job;
+}
+// Tunggu job selesai paling lama waitMs; return true bila sudah final.
+async function waitJob(job, waitMs) {
+  const deadline = Date.now() + waitMs;
+  while (job.state === 'uploading' && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 250));
+  }
+  return job.state !== 'uploading';
+}
 
 // ============================================================
 // TELEGRAM CLIENT INITIALIZATION
@@ -1677,7 +1716,7 @@ app.get('/api/files', checkConfig, (req, res) => {
 // duplicateOf }. Throw saat gagal; err.sessionRevoked diset bila Telegram
 // mencabut sesi (caller memetakannya ke 409). File staging dibersihkan di
 // semua jalur.
-async function uploadStagedFileToTelegram({ fileKey, uploadId, tempFilePath, tempDir, sourcePath, originalName, mimeType, totalSize }) {
+async function uploadStagedFileToTelegram({ fileKey, uploadId, tempFilePath, tempDir, sourcePath, originalName, mimeType, totalSize, knownHash }) {
   const category = getCategory(originalName, mimeType);
   uploadProgress.set(uploadId, { total: 100, uploaded: 0, status: 'uploading', fileKey, filename: originalName });
 
@@ -1690,7 +1729,7 @@ async function uploadStagedFileToTelegram({ fileKey, uploadId, tempFilePath, tem
 
     // Content identity, not filename. A renamed copy of an existing photo is
     // still a duplicate and should never consume Telegram quota again.
-    const contentHash = await hashFile(tempFilePath).catch(() => null);
+    const contentHash = knownHash || await hashFile(tempFilePath).catch(() => null);
     const twin = contentHash ? db.getFileByHashAndSize(contentHash, totalSize) : null;
     if (twin) {
       console.log(`Skipping content duplicate: ${originalName} == ${twin.filename}`);
@@ -1704,10 +1743,16 @@ async function uploadStagedFileToTelegram({ fileKey, uploadId, tempFilePath, tem
 
     await ensureConnection();
 
+    // Worker paralel gramjs dinaikkan untuk file besar: satu koneksi
+    // MTProto lewat proxy egress jauh di bawah kemampuan jalurnya
+    // (terukur ±0,5 MB/dtk pada 3 worker, 2026-12-21).
+    const workers = totalSize > 100 * 1024 * 1024 ? 16
+      : totalSize > 10 * 1024 * 1024 ? 8
+      : TRANSFER_WORKERS;
     const message = await client.sendFile(config.chatId, {
       file: tempFilePath,
       forceDocument: true,
-      workers: TRANSFER_WORKERS,
+      workers,
       progressCallback: (progress) => {
         const pct = Math.round(progress * 100);
         const p = uploadProgress.get(uploadId);
@@ -1924,27 +1969,32 @@ app.post('/api/upload', checkConfig, upload.single('file'), async (req, res) => 
     try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
     uploadProgress.set(uploadId, { total: 100, uploaded: 100, status: 'done', fileKey: existing.file_key, filename: originalName });
     setTimeout(() => uploadProgress.delete(uploadId), 10000);
-    const dupBase = (process.env.PUBLIC_URL || '').replace(/\/$/, '')
-      || `${req.protocol}://${req.get('host')}`;
-    return res.json({ success: true, fileKey: existing.file_key, filename: originalName, size: totalSize, mimeType, directLink: `${dupBase}/api/download/${existing.file_key}`, skipped: true });
+    const dupLink = directLinkFor(req, existing.file_key);
+    return res.json({ success: true, fileKey: existing.file_key, filename: originalName, size: totalSize, mimeType, directLink: dupLink.directLink, directLinkExpiresAt: dupLink.directLinkExpiresAt, skipped: true });
   }
 
   const tempDir2 = path.join(uploadDir, uploadId);
   const tempFilePath = path.join(tempDir2, path.basename(originalName));
 
-  try {
-    const result = await uploadStagedFileToTelegram({ fileKey, uploadId, tempFilePath, tempDir: tempDir2, sourcePath: filePath, originalName, mimeType, totalSize });
-    // Samakan bentuk respons dengan /api/upload-url supaya bot/AI agent
-    // selalu dapat directLink, bukan cuma fileKey.
-    const base = (process.env.PUBLIC_URL || '').replace(/\/$/, '')
-      || `${req.protocol}://${req.get('host')}`;
-    return res.json({ success: true, fileKey: result.fileKey, filename: originalName, size: totalSize, mimeType, directLink: `${base}/api/download/${result.fileKey}`, ...(result.skipped ? { skipped: true, duplicateOf: result.duplicateOf } : {}) });
-  } catch (err) {
+  // Fase Telegram berjalan di latar; request hanya menunggu ±8 detik.
+  // File kecil selesai di tempat (perilaku lama), file besar menerima
+  // 202 + statusUrl untuk di-polling — bukan 502 timeout dari relay
+  // padahal upload-nya sendiri berhasil.
+  const job = trackJob(uploadId, originalName, totalSize,
+    uploadStagedFileToTelegram({ fileKey, uploadId, tempFilePath, tempDir: tempDir2, sourcePath: filePath, originalName, mimeType, totalSize }));
+  if (!await waitJob(job, 8000)) {
+    return res.status(202).json({ success: true, accepted: true, uploadId, filename: originalName, size: totalSize, status: 'uploading', statusUrl: `/api/upload-status/${encodeURIComponent(uploadId)}` });
+  }
+  if (job.state === 'error') {
+    const err = job.error;
     if (err.sessionRevoked) {
       return res.status(409).json({ error: err.publicMessage || SESSION_REVOKED_MESSAGE, sessionRevoked: true });
     }
     return res.status(500).json({ error: err.publicMessage || err.message });
   }
+  const result = job.result;
+  const link = directLinkFor(req, result.fileKey);
+  return res.json({ success: true, fileKey: result.fileKey, filename: originalName, size: totalSize, mimeType, directLink: link.directLink, directLinkExpiresAt: link.directLinkExpiresAt, ...(result.skipped ? { skipped: true, duplicateOf: result.duplicateOf } : {}) });
 });
 
 // 5b2. Upload dari URL — bot / AI kirim link, server yang mengunduh.
@@ -1974,58 +2024,410 @@ app.all('/api/upload-url', checkConfig, async (req, res) => {
   const tempDir2 = path.join(uploadDir, uploadId);
   const stagedPath = path.join(tempDir2, 'download.bin');
 
-  try {
-    fs.mkdirSync(tempDir2, { recursive: true });
-    const dl = await downloadUrlToFile(parsed.toString(), stagedPath);
+  // Unduh + teruskan ke Telegram di latar; request menunggu ±8 detik saja.
+  // File kecil selesai di tempat seperti dulu, file besar menerima
+  // 202 + statusUrl (polling sampai done, di sana ada directLink).
+  const work = (async () => {
+    try {
+      fs.mkdirSync(tempDir2, { recursive: true });
+      const dl = await downloadUrlToFile(parsed.toString(), stagedPath);
 
-    let originalName = typeof wantedName === 'string' && wantedName.trim()
-      ? sanitizeFilename(wantedName)
-      : null;
-    if (!originalName) {
-      originalName = sanitizeFilename(filenameFromContentDisposition(dl.contentDisposition) || '');
-      if (!originalName || originalName === 'file') {
-        try {
-          originalName = sanitizeFilename(decodeURIComponent(parsed.pathname.split('/').pop() || ''));
-        } catch { originalName = 'file'; }
+      let originalName = typeof wantedName === 'string' && wantedName.trim()
+        ? sanitizeFilename(wantedName)
+        : null;
+      if (!originalName) {
+        originalName = sanitizeFilename(filenameFromContentDisposition(dl.contentDisposition) || '');
+        if (!originalName || originalName === 'file') {
+          try {
+            originalName = sanitizeFilename(decodeURIComponent(parsed.pathname.split('/').pop() || ''));
+          } catch { originalName = 'file'; }
+        }
       }
-    }
-    if (!path.extname(originalName) && dl.contentType && MIME_EXT[dl.contentType]) {
-      originalName += MIME_EXT[dl.contentType];
-    }
-    const mimeType = dl.contentType || 'application/octet-stream';
-    const tempFilePath = path.join(tempDir2, path.basename(originalName));
+      if (!path.extname(originalName) && dl.contentType && MIME_EXT[dl.contentType]) {
+        originalName += MIME_EXT[dl.contentType];
+      }
+      const mimeType = dl.contentType || 'application/octet-stream';
+      const tempFilePath = path.join(tempDir2, path.basename(originalName));
 
-    const result = await uploadStagedFileToTelegram({ fileKey, uploadId, tempFilePath, tempDir: tempDir2, sourcePath: stagedPath, originalName, mimeType, totalSize: dl.size });
-
-    const base = (process.env.PUBLIC_URL || '').replace(/\/$/, '')
-      || `${req.protocol}://${req.get('host')}`;
-    const directLink = `${base}/api/download/${result.fileKey}`;
-    const out = {
-      success: true,
-      fileKey: result.fileKey,
-      filename: originalName,
-      size: dl.size,
-      mimeType,
-      directLink,
-      ...(result.skipped ? { skipped: true, duplicateOf: result.duplicateOf } : {}),
-    };
-    // Link yang langsung bisa di-fetch bot/AI tanpa header (pakai ?api_key=).
-    if (process.env.DRIVE_API_KEY) {
-      out.directLinkWithKey = `${directLink}?api_key=${process.env.DRIVE_API_KEY}`;
+      const result = await uploadStagedFileToTelegram({ fileKey, uploadId, tempFilePath, tempDir: tempDir2, sourcePath: stagedPath, originalName, mimeType, totalSize: dl.size });
+      return { fileKey: result.fileKey, filename: originalName, size: dl.size, mimeType, skipped: result.skipped, duplicateOf: result.duplicateOf };
+    } catch (err) {
+      try { if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath); } catch {}
+      try { if (fs.existsSync(tempDir2)) fs.rmdirSync(tempDir2); } catch {}
+      const p = uploadProgress.get(uploadId);
+      if (p && p.status !== 'error') { p.status = 'error'; p.error = err.message; }
+      throw err;
     }
-    return res.json(out);
-  } catch (err) {
-    try { if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath); } catch {}
-    try { if (fs.existsSync(tempDir2)) fs.rmdirSync(tempDir2); } catch {}
-    const p = uploadProgress.get(uploadId);
-    if (p && p.status !== 'error') { p.status = 'error'; p.error = err.message; }
+  })();
+  const job = trackJob(uploadId, null, null, work);
+  if (!await waitJob(job, 8000)) {
+    return res.status(202).json({ success: true, accepted: true, uploadId, status: 'uploading', statusUrl: `/api/upload-status/${encodeURIComponent(uploadId)}` });
+  }
+  if (job.state === 'error') {
+    const err = job.error;
     if (err.sessionRevoked) {
       return res.status(409).json({ error: err.publicMessage || SESSION_REVOKED_MESSAGE, sessionRevoked: true });
     }
     return res.status(500).json({ error: err.publicMessage || err.message });
   }
+  const r = job.result;
+  const link = directLinkFor(req, r.fileKey);
+  return res.json({
+    success: true,
+    fileKey: r.fileKey,
+    filename: r.filename,
+    size: r.size,
+    mimeType: r.mimeType,
+    directLink: link.directLink,
+    directLinkExpiresAt: link.directLinkExpiresAt,
+    // Alias kompatibilitas: dulu link ini membawa API key mentah; sekarang
+    // isinya sama dengan directLink (token bertanda tangan per-file).
+    directLinkWithKey: link.directLink,
+    ...(r.skipped ? { skipped: true, duplicateOf: r.duplicateOf } : {}),
+  });
 });
 
+
+// ── Upload chunked paralel (file besar s.d. 2 GiB) ────────────────────
+// Sekali-kirim lewat jalur publik mustahil untuk file besar: Cloudflare
+// membatasi body per request dan relay punya timeout, sementara fase
+// Telegram sendiri berjalan ±0,5 MB/dtk. Protokolnya:
+//   POST /api/upload-init     {filename,size,mimeType?,sha256?}
+//                             -> {uploadId, chunkSize, totalChunks}
+//   PUT  /api/upload-chunk/:uploadId/:index   body mentah potongan,
+//        header opsional X-Chunk-Sha256 (diverifikasi; salah -> 422,
+//        potongan tidak disimpan, klien mengulang potongan itu saja)
+//        Potongan boleh paralel & urutan bebas; PUT ulang idempoten.
+//   POST /api/upload-complete/:uploadId {sha256?}
+//        Rakit + verifikasi ukuran & SHA-256 file utuh, lalu teruskan ke
+//        Telegram di latar -> 202 + statusUrl (atau langsung done bila
+//        cepat). File parsial/korup tidak pernah tercatat di DB.
+//   GET  /api/upload-status/:uploadId
+//        receiving | assembling | uploading | done | error; saat done
+//        membawa fileKey + directLink bertanda tangan.
+//   DELETE /api/upload-session/:uploadId  batalkan & bersihkan staging.
+// Sesi disimpan di disk (meta.json) sehingga restart app tidak
+// menghilangkan potongan yang sudah diterima; sesi assembling/uploading
+// dilanjutkan otomatis saat boot.
+const chunkedDir = path.join(uploadDir, 'chunked');
+fs.mkdirSync(chunkedDir, { recursive: true });
+const CHUNKED_TTL_MS = 24 * 60 * 60 * 1000;
+
+function chunkSessionDir(uploadId) {
+  if (!/^[a-f0-9]{32}$/.test(uploadId || '')) return null;
+  return path.join(chunkedDir, uploadId);
+}
+function readChunkMeta(uploadId) {
+  const dir = chunkSessionDir(uploadId);
+  if (!dir) return null;
+  try { return JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); }
+  catch { return null; }
+}
+function writeChunkMeta(uploadId, meta) {
+  const dir = chunkSessionDir(uploadId);
+  meta.updatedAt = Date.now();
+  const tmp = path.join(dir, 'meta.json.tmp');
+  fs.writeFileSync(tmp, JSON.stringify(meta));
+  fs.renameSync(tmp, path.join(dir, 'meta.json'));
+}
+function expectedChunkSize(meta, index) {
+  if (index < meta.totalChunks - 1) return meta.chunkSize;
+  return meta.size - meta.chunkSize * (meta.totalChunks - 1);
+}
+
+app.post('/api/upload-init', checkConfig, (req, res) => {
+  const { filename, size, mimeType, sha256 } = req.body || {};
+  const originalName = sanitizeFilename(typeof filename === 'string' ? filename : '');
+  const totalSize = Number(size);
+  if (!Number.isFinite(totalSize) || totalSize < 0 || !Number.isInteger(totalSize)) {
+    return res.status(400).json({ error: 'Parameter size (byte, bilangan bulat >= 0) wajib diisi.' });
+  }
+  if (totalSize > MAX_UPLOAD_BYTES) {
+    return res.status(413).json({ error: `Ukuran file ${(totalSize / 1024 / 1024).toFixed(1)} MiB melebihi batas maksimal Telegram ${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)} MiB per file.` });
+  }
+  const wantedHash = typeof sha256 === 'string' && /^[a-f0-9]{64}$/i.test(sha256) ? sha256.toLowerCase() : null;
+  // Duplikat isi: tidak perlu kirim byte apa pun.
+  if (wantedHash) {
+    const twin = db.getFileByHashAndSize(wantedHash, totalSize);
+    if (twin) {
+      const link = directLinkFor(req, twin.file_key);
+      return res.json({ success: true, skipped: true, fileKey: twin.file_key, filename: twin.filename, size: totalSize, directLink: link.directLink, directLinkExpiresAt: link.directLinkExpiresAt });
+    }
+  }
+  const uploadId = crypto.randomBytes(16).toString('hex');
+  const totalChunks = totalSize === 0 ? 0 : Math.ceil(totalSize / UPLOAD_CHUNK_BYTES);
+  const meta = {
+    uploadId, filename: originalName, size: totalSize,
+    mimeType: typeof mimeType === 'string' && mimeType ? mimeType : 'application/octet-stream',
+    sha256: wantedHash, chunkSize: UPLOAD_CHUNK_BYTES, totalChunks,
+    received: {}, state: 'receiving', fileKey: generateFileKey(),
+    createdAt: Date.now(), updatedAt: Date.now(), result: null, error: null,
+  };
+  fs.mkdirSync(chunkSessionDir(uploadId), { recursive: true });
+  writeChunkMeta(uploadId, meta);
+  return res.json({ success: true, uploadId, filename: originalName, size: totalSize, chunkSize: meta.chunkSize, totalChunks, maxUploadBytes: MAX_UPLOAD_BYTES });
+});
+
+app.put('/api/upload-chunk/:uploadId/:index', checkConfig, (req, res) => {
+  const { uploadId } = req.params;
+  const index = Number(req.params.index);
+  const meta = readChunkMeta(uploadId);
+  if (!meta) return res.status(404).json({ error: 'Sesi upload tidak ditemukan (mungkin kedaluwarsa). Mulai lagi dari /api/upload-init.' });
+  if (meta.state !== 'receiving') return res.status(409).json({ error: `Sesi upload sudah berstatus ${meta.state}, potongan tidak diterima lagi.` });
+  if (!Number.isInteger(index) || index < 0 || index >= meta.totalChunks) {
+    return res.status(400).json({ error: `Indeks potongan harus 0..${meta.totalChunks - 1}.` });
+  }
+  const expected = expectedChunkSize(meta, index);
+  const dir = chunkSessionDir(uploadId);
+  const partPath = path.join(dir, `part-${index}`);
+  const tmpPath = `${partPath}.tmp-${crypto.randomBytes(4).toString('hex')}`;
+  const hash = crypto.createHash('sha256');
+  let receivedBytes = 0;
+  let failed = false;
+  const out = fs.createWriteStream(tmpPath);
+  req.on('data', (chunk) => {
+    receivedBytes += chunk.length;
+    if (receivedBytes > expected) {
+      failed = true;
+      req.destroy();
+      out.destroy();
+      try { fs.unlinkSync(tmpPath); } catch {}
+      if (!res.headersSent) res.status(413).json({ error: `Potongan ${index} melebihi ukuran yang diharapkan (${expected} byte).` });
+      return;
+    }
+    hash.update(chunk);
+    if (!out.write(chunk)) { req.pause(); out.once('drain', () => req.resume()); }
+  });
+  req.on('end', () => {
+    if (failed) return;
+    out.end(() => {
+      const digest = hash.digest('hex');
+      const declared = String(req.headers['x-chunk-sha256'] || '').toLowerCase();
+      if (receivedBytes !== expected) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        return res.status(422).json({ error: `Potongan ${index} tidak utuh: diterima ${receivedBytes} dari ${expected} byte. Kirim ulang potongan ini.` });
+      }
+      if (declared && declared !== digest) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        return res.status(422).json({ error: `SHA-256 potongan ${index} tidak cocok. Kirim ulang potongan ini.` });
+      }
+      fs.renameSync(tmpPath, partPath);
+      // Meta dibaca ulang: potongan paralel lain mungkin baru saja tercatat.
+      const fresh = readChunkMeta(uploadId) || meta;
+      fresh.received[index] = digest;
+      writeChunkMeta(uploadId, fresh);
+      const receivedCount = Object.keys(fresh.received).length;
+      return res.json({ success: true, uploadId, index, receivedChunks: receivedCount, totalChunks: fresh.totalChunks, complete: receivedCount === fresh.totalChunks });
+    });
+  });
+  req.on('error', () => {
+    out.destroy();
+    try { fs.unlinkSync(tmpPath); } catch {}
+    if (!res.headersSent) res.status(400).json({ error: 'Koneksi terputus saat menerima potongan. Kirim ulang potongan ini.' });
+  });
+});
+
+// Rakit potongan -> verifikasi -> Telegram. Dipakai complete + resume boot.
+async function finishChunkedUpload(uploadId) {
+  const meta = readChunkMeta(uploadId);
+  if (!meta) throw new Error('Sesi upload tidak ditemukan.');
+  if (meta.state === 'done' && meta.result) return meta.result;
+  const dir = chunkSessionDir(uploadId);
+  // Crash setelah Telegram+DB selesai tapi sebelum meta ditandai done:
+  // file sudah jadi, jangan unggah ulang.
+  const already = db.getFile(meta.fileKey) || (meta.sha256 ? db.getFileByHashAndSize(meta.sha256, meta.size) : null);
+  if (already) {
+    meta.state = 'done'; meta.error = null;
+    meta.result = { fileKey: already.file_key, filename: meta.filename, size: meta.size, mimeType: meta.mimeType, sha256: meta.sha256, skipped: already.file_key !== meta.fileKey, duplicateOf: null };
+    writeChunkMeta(uploadId, meta);
+    return meta.result;
+  }
+  meta.state = 'assembling'; meta.error = null; writeChunkMeta(uploadId, meta);
+
+  const assembledDir0 = path.join(dir, 'assembled');
+  const assembledPath0 = path.join(assembledDir0, path.basename(meta.filename));
+  const haveAssembled = fs.existsSync(assembledPath0) && fs.statSync(assembledPath0).size === meta.size;
+  const missing = [];
+  for (let i = 0; i < meta.totalChunks; i++) {
+    if (!meta.received[i] || !fs.existsSync(path.join(dir, `part-${i}`))) missing.push(i);
+  }
+  if (missing.length && !haveAssembled) {
+    meta.state = 'receiving'; writeChunkMeta(uploadId, meta);
+    const err = new Error(`Potongan belum lengkap: kurang ${missing.length} dari ${meta.totalChunks}.`);
+    err.missing = missing.slice(0, 1000);
+    err.incomplete = true;
+    throw err;
+  }
+
+  const assembledDir = assembledDir0;
+  fs.mkdirSync(assembledDir, { recursive: true });
+  const assembledPath = assembledPath0;
+  const partialPath = `${assembledPath}.partial`;
+  const hash = crypto.createHash('sha256');
+  let assembledBytes = 0;
+  try {
+    const out = haveAssembled ? null : fs.createWriteStream(partialPath);
+    const sources = haveAssembled
+      ? [assembledPath]
+      : Array.from({ length: meta.totalChunks }, (_, i) => path.join(dir, `part-${i}`));
+    for (const sourcePath of sources) {
+      for await (const chunk of fs.createReadStream(sourcePath)) {
+        hash.update(chunk);
+        assembledBytes += chunk.length;
+        if (out && !out.write(chunk)) await new Promise(r => out.once('drain', r));
+      }
+    }
+    if (out) {
+      out.end();
+      await new Promise((resolve, reject) => { out.on('finish', resolve); out.on('error', reject); });
+    }
+  } catch (err) {
+    try { fs.unlinkSync(partialPath); } catch {}
+    meta.state = 'receiving'; writeChunkMeta(uploadId, meta);
+    throw err;
+  }
+  const digest = hash.digest('hex');
+  if (assembledBytes !== meta.size) {
+    try { fs.unlinkSync(partialPath); } catch {}
+    meta.state = 'error'; meta.error = `Ukuran hasil rakitan ${assembledBytes} != deklarasi ${meta.size}. File tidak dicatat.`;
+    writeChunkMeta(uploadId, meta);
+    throw new Error(meta.error);
+  }
+  if (meta.sha256 && meta.sha256 !== digest) {
+    try { fs.unlinkSync(partialPath); } catch {}
+    meta.state = 'error'; meta.error = 'SHA-256 file utuh tidak cocok dengan deklarasi. File tidak dicatat; periksa potongan lalu ulangi.';
+    writeChunkMeta(uploadId, meta);
+    throw new Error(meta.error);
+  }
+  if (!haveAssembled) fs.renameSync(partialPath, assembledPath);
+  // Potongan tidak dibutuhkan lagi setelah rakitan terverifikasi.
+  for (let i = 0; i < meta.totalChunks; i++) {
+    try { fs.unlinkSync(path.join(dir, `part-${i}`)); } catch {}
+  }
+
+  meta.state = 'uploading'; writeChunkMeta(uploadId, meta);
+  try {
+    const result = await uploadStagedFileToTelegram({
+      fileKey: meta.fileKey, uploadId, tempFilePath: assembledPath, tempDir: assembledDir,
+      originalName: meta.filename, mimeType: meta.mimeType, totalSize: meta.size, knownHash: digest,
+    });
+    const fresh = readChunkMeta(uploadId) || meta;
+    fresh.state = 'done';
+    fresh.result = { fileKey: result.fileKey, filename: meta.filename, size: meta.size, mimeType: meta.mimeType, sha256: digest, skipped: !!result.skipped, duplicateOf: result.duplicateOf || null };
+    fresh.error = null;
+    writeChunkMeta(uploadId, fresh);
+    return fresh.result;
+  } catch (err) {
+    const fresh = readChunkMeta(uploadId) || meta;
+    fresh.state = 'error';
+    fresh.error = err.publicMessage || err.message;
+    writeChunkMeta(uploadId, fresh);
+    throw err;
+  }
+}
+
+app.post('/api/upload-complete/:uploadId', checkConfig, async (req, res) => {
+  const { uploadId } = req.params;
+  const meta = readChunkMeta(uploadId);
+  if (!meta) return res.status(404).json({ error: 'Sesi upload tidak ditemukan (mungkin kedaluwarsa).' });
+  const declared = req.body && typeof req.body.sha256 === 'string' ? req.body.sha256.toLowerCase() : null;
+  if (declared && /^[a-f0-9]{64}$/.test(declared) && !meta.sha256) {
+    meta.sha256 = declared;
+    writeChunkMeta(uploadId, meta);
+  }
+  if (meta.state === 'done' && meta.result) {
+    const link = directLinkFor(req, meta.result.fileKey);
+    return res.json({ success: true, status: 'done', ...meta.result, directLink: link.directLink, directLinkExpiresAt: link.directLinkExpiresAt });
+  }
+  let job = uploadJobs.get(uploadId);
+  if (!job || job.state === 'error') {
+    job = trackJob(uploadId, meta.filename, meta.size, finishChunkedUpload(uploadId));
+  }
+  if (!await waitJob(job, 8000)) {
+    return res.status(202).json({ success: true, accepted: true, uploadId, status: 'uploading', statusUrl: `/api/upload-status/${encodeURIComponent(uploadId)}` });
+  }
+  if (job.state === 'error') {
+    const err = job.error;
+    if (err.incomplete) return res.status(409).json({ error: err.message, missing: err.missing });
+    if (err.sessionRevoked) return res.status(409).json({ error: err.publicMessage || SESSION_REVOKED_MESSAGE, sessionRevoked: true });
+    return res.status(500).json({ error: err.publicMessage || err.message });
+  }
+  const link = directLinkFor(req, job.result.fileKey);
+  return res.json({ success: true, status: 'done', ...job.result, directLink: link.directLink, directLinkExpiresAt: link.directLinkExpiresAt });
+});
+
+app.get('/api/upload-status/:uploadId', (req, res) => {
+  const { uploadId } = req.params;
+  const meta = readChunkMeta(uploadId);
+  const job = uploadJobs.get(uploadId);
+  const progress = uploadProgress.get(uploadId);
+  if (meta) {
+    const out = {
+      success: true, uploadId, status: meta.state, filename: meta.filename, size: meta.size,
+      receivedChunks: Object.keys(meta.received || {}).length, totalChunks: meta.totalChunks,
+    };
+    if (progress && typeof progress.uploaded === 'number') out.telegramProgress = progress.uploaded;
+    if (meta.state === 'done' && meta.result) {
+      const link = directLinkFor(req, meta.result.fileKey);
+      Object.assign(out, meta.result, { directLink: link.directLink, directLinkExpiresAt: link.directLinkExpiresAt });
+    }
+    if (meta.state === 'error') out.error = meta.error || 'Upload gagal.';
+    return res.json(out);
+  }
+  if (job) {
+    const out = { success: true, uploadId, status: job.state === 'uploading' ? 'uploading' : job.state, filename: job.filename, size: job.size };
+    if (progress && typeof progress.uploaded === 'number') out.telegramProgress = progress.uploaded;
+    if (job.state === 'done' && job.result) {
+      const r = job.result;
+      const link = directLinkFor(req, r.fileKey);
+      Object.assign(out, {
+        fileKey: r.fileKey, filename: r.filename || job.filename, size: r.size != null ? r.size : job.size,
+        mimeType: r.mimeType, skipped: !!r.skipped, duplicateOf: r.duplicateOf || null,
+        directLink: link.directLink, directLinkExpiresAt: link.directLinkExpiresAt,
+      });
+    }
+    if (job.state === 'error') out.error = (job.error && (job.error.publicMessage || job.error.message)) || 'Upload gagal.';
+    return res.json(out);
+  }
+  if (progress) return res.json({ success: true, uploadId, status: progress.status, telegramProgress: progress.uploaded, fileKey: progress.fileKey || null, filename: progress.filename || null });
+  return res.status(404).json({ error: 'Upload tidak ditemukan (mungkin sudah kedaluwarsa).' });
+});
+
+app.delete('/api/upload-session/:uploadId', checkConfig, (req, res) => {
+  const dir = chunkSessionDir(req.params.uploadId);
+  if (!dir || !fs.existsSync(dir)) return res.status(404).json({ error: 'Sesi upload tidak ditemukan.' });
+  fs.rmSync(dir, { recursive: true, force: true });
+  uploadJobs.delete(req.params.uploadId);
+  return res.json({ success: true });
+});
+
+// Terbitkan directLink baru untuk file yang sudah ada (token lama
+// kedaluwarsa / link hilang). Butuh auth biasa.
+app.get('/api/files/:fileKey/link', checkConfig, (req, res) => {
+  const file = db.getFile(req.params.fileKey);
+  if (!file) return res.status(404).json({ error: 'File tidak ditemukan.' });
+  const link = directLinkFor(req, file.file_key);
+  return res.json({ success: true, fileKey: file.file_key, filename: file.filename, size: file.total_size, directLink: link.directLink, directLinkExpiresAt: link.directLinkExpiresAt });
+});
+
+// Resume sesi chunked yang terputus restart + sapu staging kedaluwarsa.
+function sweepChunkedSessions() {
+  let names = [];
+  try { names = fs.readdirSync(chunkedDir); } catch { return; }
+  for (const name of names) {
+    const meta = readChunkMeta(name);
+    if (!meta) continue;
+    const age = Date.now() - (meta.updatedAt || meta.createdAt || 0);
+    if ((meta.state === 'assembling' || meta.state === 'uploading') && !uploadJobs.has(name)) {
+      console.log(`Melanjutkan upload chunked terputus: ${meta.filename} (${name})`);
+      trackJob(name, meta.filename, meta.size, finishChunkedUpload(name));
+    } else if (age > CHUNKED_TTL_MS && meta.state !== 'uploading' && meta.state !== 'assembling') {
+      fs.rmSync(path.join(chunkedDir, name), { recursive: true, force: true });
+    }
+  }
+}
+setTimeout(sweepChunkedSessions, 15000).unref();
+setInterval(sweepChunkedSessions, 60 * 60 * 1000).unref();
 
 // 5b. Upload progress SSE
 app.get('/api/upload-progress/:uploadId', (req, res) => {
@@ -2714,6 +3116,60 @@ app.get('/api/text/:fileKey', checkConfig, async (req, res) => {
 });
 
 // 7b. Download Original (bypass compression, direct file download)
+// Download streaming langsung dari Telegram: header respons dikirim
+// seketika, byte mengalir sambil diunduh (dan disimpan ke cache). Jalur
+// lama menunggu unduhan Telegram selesai dulu baru mengirim byte pertama,
+// sehingga file besar kena timeout relay persis seperti upload dulu.
+async function streamTelegramDownload(req, res, file, fileKey, baseName, attachment) {
+  await ensureConnection();
+  const messages = await client.getMessages(config.chatId, { ids: [parseInt(file.telegram_media_id)] });
+  if (!messages || messages.length === 0 || !messages[0].media) {
+    return res.status(404).json({ error: 'Pesan atau media tidak ditemukan di Telegram.' });
+  }
+  const ext = path.extname(baseName) || '';
+  const targetPath = path.join(cacheDir, `${fileKey}${ext}`);
+  const partialPath = `${targetPath}.partial`;
+  let cacheOut = null;
+  try { cacheOut = fs.createWriteStream(partialPath); } catch {}
+  res.setHeader('Content-Type', getMimeTypeByFilename(baseName));
+  if (file.total_size) res.setHeader('Content-Length', String(file.total_size));
+  if (attachment) {
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(baseName)}`);
+  }
+  res.flushHeaders();
+  let sent = 0;
+  let aborted = false;
+  req.on('close', () => { aborted = true; });
+  try {
+    for await (const chunk of client.iterDownload({ file: messages[0].media, requestSize: 1024 * 1024 })) {
+      if (aborted) break;
+      sent += chunk.length;
+      if (cacheOut && !cacheOut.write(chunk)) await new Promise(r => cacheOut.once('drain', r));
+      if (!res.write(chunk)) await new Promise(r => res.once('drain', r));
+    }
+  } catch (err) {
+    markRevokedIfNeeded(err, 'download');
+    if (cacheOut) cacheOut.destroy();
+    try { fs.unlinkSync(partialPath); } catch {}
+    if (!res.writableEnded) res.destroy(err);
+    return;
+  }
+  if (cacheOut) {
+    cacheOut.end();
+    await new Promise(r => cacheOut.on('finish', r));
+    // Hanya cache utuh yang boleh terlihat sebagai file jadi.
+    if (!aborted && (!file.total_size || sent === file.total_size)) {
+      try { fs.renameSync(partialPath, targetPath); markCacheAccess(targetPath); } catch {}
+      if (!file.content_hash) {
+        try { db.updateFileHash(fileKey, await hashFile(targetPath)); } catch {}
+      }
+    } else {
+      try { fs.unlinkSync(partialPath); } catch {}
+    }
+  }
+  if (!res.writableEnded) res.end();
+}
+
 app.get('/api/download-original/:fileKey', checkConfig, async (req, res) => {
   const { fileKey } = req.params;
   try {
@@ -2726,6 +3182,10 @@ app.get('/api/download-original/:fileKey', checkConfig, async (req, res) => {
     }
 
     const ext = path.extname(baseName) || '';
+    const cachedPath = path.join(cacheDir, `${fileKey}${ext}`);
+    if (!isSplit && !fs.existsSync(cachedPath)) {
+      return await streamTelegramDownload(req, res, file, fileKey, baseName, true);
+    }
     let targetPath;
     if (isSplit) {
       targetPath = await ensureMergedCache(fileKey, parts, baseName);
@@ -2784,6 +3244,10 @@ app.get('/api/download/:fileKey', checkConfig, async (req, res) => {
     }
 
     const ext = path.extname(baseName) || '';
+    const cachedPath = path.join(cacheDir, `${fileKey}${ext}`);
+    if (!isSplit && !fs.existsSync(cachedPath)) {
+      return await streamTelegramDownload(req, res, file, fileKey, baseName, true);
+    }
     let targetPath;
     if (isSplit) {
       targetPath = await ensureMergedCache(fileKey, parts, baseName);

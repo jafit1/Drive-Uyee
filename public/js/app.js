@@ -1668,11 +1668,122 @@ function pumpUploadQueue() {
   if (!failed && !isUploadPanelCollapsed()) jadwalkanTutupPanelUnggahan();
 }
 
+/* File besar (>4 MB) lewat upload chunked paralel: potongan 4 MB, 4 jalur
+   bersamaan, SHA-256 per potongan diverifikasi server, lalu complete +
+   polling status sampai file tercatat di Telegram. Sekali-kirim untuk
+   file besar selalu mati di timeout relay (tembok ±3,5 MB, 2026-12-21). */
+var CHUNKED_THRESHOLD = 4 * 1024 * 1024;
+var CHUNK_PARALLEL = 4;
+
+function sha256Hex(buffer) {
+  return crypto.subtle.digest('SHA-256', buffer).then(function (digest) {
+    return Array.prototype.map.call(new Uint8Array(digest), function (b) {
+      return ('0' + b.toString(16)).slice(-2);
+    }).join('');
+  });
+}
+
+function pollUploadStatus(statusUrl, up) {
+  return new Promise(function (resolve, reject) {
+    var tries = 0;
+    (function tick() {
+      api(statusUrl).then(function (s) {
+        if (s.status === 'done') return resolve(s);
+        if (s.status === 'error') return reject(new Error(s.error || 'Upload gagal'));
+        if (typeof s.telegramProgress === 'number') {
+          up.progress = Math.min(0.99, 0.9 + s.telegramProgress / 1000);
+          updateUploadItem(up);
+        }
+        if (++tries > 7200) return reject(new Error('Status upload tidak kunjung selesai'));
+        setTimeout(tick, 2000);
+      }).catch(function () {
+        if (++tries > 7200) return reject(new Error('Status upload tidak bisa dicek'));
+        setTimeout(tick, 3000);
+      });
+    })();
+  });
+}
+
+function startChunkedUpload(up, settle) {
+  var file = up.file;
+  api('/api/upload-init', {
+    method: 'POST',
+    body: { filename: up.name, size: file.size, mimeType: file.type || 'application/octet-stream' }
+  }).then(function (init) {
+    if (init.skipped) { settle('done', ''); return null; }
+    var chunkSize = init.chunkSize;
+    var totalChunks = init.totalChunks;
+    var nextIndex = 0;
+    var sentBytes = 0;
+    function sendChunk(index) {
+      var start = index * chunkSize;
+      var blob = file.slice(start, Math.min(file.size, start + chunkSize));
+      return blob.arrayBuffer().then(function (buf) {
+        return sha256Hex(buf).then(function (hex) {
+          var attempt = 0;
+          function tryOnce() {
+            return fetch('/api/upload-chunk/' + init.uploadId + '/' + index, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/octet-stream', 'X-Chunk-Sha256': hex },
+              body: buf
+            }).then(function (res) {
+              if (res.ok) return res.json();
+              return res.json().catch(function () { return {}; }).then(function (d) {
+                throw new Error(d.error || ('HTTP ' + res.status));
+              });
+            }).catch(function (err) {
+              if (++attempt >= 5) throw err;
+              return new Promise(function (r) { setTimeout(r, 1000 * attempt); }).then(tryOnce);
+            });
+          }
+          return tryOnce();
+        });
+      }).then(function () {
+        sentBytes += blob.size;
+        up.progress = Math.min(0.9, sentBytes / file.size * 0.9);
+        updateUploadItem(up);
+        saveUploadMeta(up);
+      });
+    }
+    function worker() {
+      if (nextIndex >= totalChunks) return Promise.resolve();
+      var index = nextIndex++;
+      return sendChunk(index).then(worker);
+    }
+    var workers = [];
+    for (var i = 0; i < Math.min(CHUNK_PARALLEL, totalChunks); i++) workers.push(worker());
+    return Promise.all(workers).then(function () {
+      return api('/api/upload-complete/' + init.uploadId, { method: 'POST', body: {} });
+    }).then(function (done) {
+      if (done.status === 'done') { settle('done', ''); return null; }
+      return pollUploadStatus(done.statusUrl || ('/api/upload-status/' + init.uploadId), up)
+        .then(function () { settle('done', ''); });
+    });
+  }).catch(function (err) {
+    var reason = (err && err.message) || 'Koneksi terputus';
+    showToast('Gagal mengunggah ' + up.name + ': ' + reason, 'error');
+    settle('error', reason);
+  });
+}
+
 function startUpload(up) {
   uploadActive++;
   up.status = 'uploading';
   saveUploadMeta(up, true);
   updateUploadItem(up);
+
+  if (up.file && up.file.size > CHUNKED_THRESHOLD) {
+    startChunkedUpload(up, function (status, reason) {
+      up.status = status;
+      up.error = reason || '';
+      if (status === 'done') { up.progress = 1; forgetUpload(up); }
+      else saveUploadMeta(up, true);
+      updateUploadItem(up);
+      uploadActive--;
+      setTimeout(pumpUploadQueue, 60);
+    });
+    return;
+  }
 
   var formData = new FormData();
   formData.append('file', up.file, up.name);
@@ -1700,7 +1811,13 @@ function startUpload(up) {
   }
 
   xhr.addEventListener('load', function () {
-    if (xhr.status >= 200 && xhr.status < 300) {
+    if (xhr.status === 202) {
+      var accepted = {};
+      try { accepted = JSON.parse(xhr.responseText) || {}; } catch (e) {}
+      pollUploadStatus(accepted.statusUrl || ('/api/upload-status/' + up.id), up)
+        .then(function () { settle('done', ''); })
+        .catch(function (err) { settle('error', (err && err.message) || 'Upload gagal'); });
+    } else if (xhr.status >= 200 && xhr.status < 300) {
       settle('done', '');
     } else {
       var reason = '';
@@ -1734,6 +1851,13 @@ function handleUrlUpload() {
   if (btn) btn.disabled = true;
   showToast('Mengunduh dari URL…');
   api('/api/upload-url', { method: 'POST', body: { url: url } })
+    .then(function (data) {
+      if (data.accepted && data.statusUrl) {
+        showToast('File besar — masih diproses di server…');
+        return pollUploadStatus(data.statusUrl, { progress: 0 });
+      }
+      return data;
+    })
     .then(function (data) {
       if (input) input.value = '';
       showToast(data.skipped ? 'Sudah ada (duplikat): ' + data.filename : 'Berhasil diunggah: ' + data.filename);

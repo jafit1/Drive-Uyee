@@ -34,16 +34,22 @@ fetch('/api/settings/api-key', {credentials:'same-origin'})
       'Upload file ke Drive Uyee:',
       '',
       '1. Dari link internet:',
-      'POST https://drive-uyee-tunnel.pages.dev/api/upload-url',
+      'POST https://drive.mjiqbal.cv/api/upload-url',
       'Header: Authorization: Bearer ' + key,
       'Body JSON: {"url": "LINK_FILE", "filename": "opsional.pdf"}',
       '',
-      '2. File lokal:',
-      'POST https://drive-uyee-tunnel.pages.dev/api/upload',
+      '2. File lokal kecil (s.d. ±8 MB):',
+      'POST https://drive.mjiqbal.cv/api/upload',
       'Header: Authorization: Bearer ' + key,
       'Multipart form-data, field "file": isi file',
       '',
-      'Respons sukses berisi fileKey dan directLink. Maksimal 128 MB.'
+      '3. File besar (maksimal 2 GB, batas Telegram) — upload chunked paralel:',
+      'POST /api/upload-init {filename, size, mimeType, sha256} -> {uploadId, chunkSize, totalChunks}',
+      'PUT /api/upload-chunk/:uploadId/:index (body mentah 4 MB/potongan, paralel, header X-Chunk-Sha256)',
+      'POST /api/upload-complete/:uploadId -> 202, lalu polling GET /api/upload-status/:uploadId sampai done',
+      '',
+      'Respons done berisi fileKey dan directLink. directLink langsung bisa dibuka tanpa header (token per-file, berlaku 30 hari). Bila respons 202, polling statusUrl-nya, jangan upload ulang.',
+      'Dokumen lengkap: https://drive.mjiqbal.cv/api-docs'
     ].join('\n');
     document.getElementById('instruksi').textContent = teks;
     const b1 = document.getElementById('copy');

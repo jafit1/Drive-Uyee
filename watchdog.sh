@@ -10,7 +10,33 @@ RELAY_WS_URL="wss://drive-uyee-relay.maxluno47.workers.dev/__relay/ws"
 LOG="$APP_DIR/watchdog.log"  # persisten: /tmp terhapus tiap VM diganti
 
 # --- app ---
-if ! pgrep -f "[d]rive-uyee/server.js" >/dev/null 2>&1; then
+# Cek robust: proses node yang cmdline-nya memuat path absolut server.js
+# Drive ini. Pola lama pgrep -f "[d]rive-uyee/server.js" false-positive
+# bila cmdline pemanggil (mis. perintah diagnostik) mengandung teks itu,
+# sehingga app yang mati tidak pernah di-start ulang. Proses node
+# server.js milik WA panel/Status Hub tidak cocok (path berbeda).
+app_alive() {
+  # comm proses node adalah "MainThread" (bukan "node"), jadi pgrep -x
+  # tidak bisa dipakai; periksa cmdline semua proses: argv0 harus node
+  # dan argumennya memuat path absolut server.js Drive ini. Shell
+  # diagnostik yang cmdline-nya mengandung teks itu argv0-nya bash,
+  # jadi tidak false-positive.
+  local proc cmd argv0
+  for proc in /proc/[0-9]*/cmdline; do
+    cmd=$(tr '\0' ' ' < "$proc" 2>/dev/null) || continue
+    argv0=${cmd%% *}
+    case "$argv0" in
+      node|*/node)
+        case "$cmd" in
+          *"$APP_DIR/server.js"*) return 0 ;;
+        esac
+        ;;
+    esac
+  done
+  # Cadangan: port 3002 benar-benar melayani status app.
+  [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3002/api/settings/status 2>/dev/null)" = "200" ]
+}
+if ! app_alive; then
   if ! ss -ltn 2>/dev/null | grep -q ':3002 '; then
     cd "$APP_DIR" || exit 1
     (setsid nohup node start.js >>/tmp/drive-uyee.log 2>&1 < /dev/null &)
