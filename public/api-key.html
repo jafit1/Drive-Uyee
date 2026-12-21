@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API Key — Drive Uyee</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.5}
+code,pre{background:#f2f2f2;border-radius:6px}
+code{padding:2px 6px;word-break:break-all}
+pre{padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+button{padding:10px 16px;border:0;border-radius:8px;background:#128c4a;color:#fff;font-size:16px}
+.muted{color:#666}
+</style>
+</head>
+<body>
+<h1>API Key Drive Uyee</h1>
+<p class="muted">Untuk AI agent / bot agar bisa upload. Perlakukan seperti password, jangan disebar.</p>
+<p id="status">Memuat…</p>
+<p><code id="key"></code></p>
+<p><button id="copy" hidden>Copy API key</button></p>
+<h2>Instruksi buat AI agent</h2>
+<pre id="instruksi"></pre>
+<p><button id="copy2" hidden>Copy instruksi + API key</button></p>
+<p><a href="/">Kembali ke Drive</a> · <a href="/api-docs">Dokumen API</a></p>
+<script>
+fetch('/api/settings/api-key', {credentials:'same-origin'})
+  .then(r => r.ok ? r.json() : Promise.reject(r.status))
+  .then(d => {
+    const key = d.apiKey || '';
+    document.getElementById('status').textContent = key ? 'API key kamu:' : 'API key belum diatur di server.';
+    document.getElementById('key').textContent = key;
+    const teks = [
+      'Upload file ke Drive Uyee:',
+      '',
+      '1. Dari link internet:',
+      'POST https://drive-uyee-tunnel.pages.dev/api/upload-url',
+      'Header: Authorization: Bearer ' + key,
+      'Body JSON: {"url": "LINK_FILE", "filename": "opsional.pdf"}',
+      '',
+      '2. File lokal:',
+      'POST https://drive-uyee-tunnel.pages.dev/api/upload',
+      'Header: Authorization: Bearer ' + key,
+      'Multipart form-data, field "file": isi file',
+      '',
+      'Respons sukses berisi fileKey dan directLink. Maksimal 128 MB.'
+    ].join('\n');
+    document.getElementById('instruksi').textContent = teks;
+    const b1 = document.getElementById('copy');
+    const b2 = document.getElementById('copy2');
+    b1.hidden = b2.hidden = !key;
+    b1.onclick = () => navigator.clipboard.writeText(key).then(() => b1.textContent = 'Tersalin');
+    b2.onclick = () => navigator.clipboard.writeText(teks).then(() => b2.textContent = 'Tersalin');
+  })
+  .catch(() => {
+    document.getElementById('status').innerHTML =
+      'Belum login. <a href="/">Login Drive dulu</a>, lalu buka halaman ini lagi.';
+  });
+</script>
+</body>
+</html>

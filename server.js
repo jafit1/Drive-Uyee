@@ -134,6 +134,10 @@ app.get('/design.md', (req, res) => {
 // Public API docs: cara upload (web / URL / API) + direct link buat bot/AI.
 app.get('/api-docs', (req, res) => res.sendFile(path.join(staticDir, 'api-docs.html')));
 
+// Halaman lihat API key: shell-nya publik, datanya dari endpoint
+// terautentikasi di bawah gate, jadi key hanya tampil setelah login web.
+app.get('/api-key', (req, res) => res.sendFile(path.join(staticDir, 'api-key.html')));
+
 // ── Auth routes (must be registered before the /api gate) ──
 app.post('/api/auth/login', auth.loginHandler);
 app.post('/api/auth/logout', auth.logoutHandler);
@@ -157,6 +161,17 @@ app.get('/api/settings/status', (req, res) => {
 
 // ── Gate: every other /api/* route requires a valid session ──
 app.use('/api', auth.requireAuth);
+
+// API key buat bot/AI agent: hanya untuk sesi login web (cookie),
+// bukan untuk pemegang API key itu sendiri.
+app.get('/api/settings/api-key', (req, res) => {
+  const cookies = req.headers.cookie || '';
+  if (!/(?:^|;\s*)drive_session=/.test(cookies)) {
+    return res.status(403).json({ error: 'Login web dulu untuk melihat API key.' });
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ apiKey: process.env.DRIVE_API_KEY || '' });
+});
 
 // Directories — media Turunan (cache, thumbnail, upload, temp) bisa dipisah
 // dari volume lewat EPHEMERAL_CACHE=1. Kalau aktif, semuanya pindah ke /tmp
